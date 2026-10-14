@@ -1,10 +1,10 @@
-# wv
+# weave
 
 <p align="center">
   <img src="assets/wv-logo.png" alt="wv" width="180" />
 </p>
 
-**Elevator pitch:** An animated tiling terminal multiplexer in Rust, with modern refinements such as agent status at a glance and a fuzzy-filtered picker to quickly navigate panes, windows and sessions.
+An animated tiling terminal multiplexer in Rust, with modern refinements such as agent status at a glance and a fuzzy-filtered picker to quickly navigate panes, windows and sessions.
 
 https://github.com/user-attachments/assets/2ef50d88-3c2b-4500-9476-76b673094fce
 
