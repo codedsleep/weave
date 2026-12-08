@@ -46,6 +46,10 @@ harness = false
 name = "compose"
 harness = false
 
+[[bench]]
+name = "process"
+harness = false
+
 # Kept as a plain release-with-LTO profile for building distributable binaries
 # by hand: `cargo build --profile dist`. It no longer drives any pipeline.
 [profile.dist]
