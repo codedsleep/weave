@@ -205,7 +205,24 @@ impl DiffRenderer {
             self.blank_covered_columns(back, &mut current_style)?;
         }
 
+        let width = usize::from(back.width);
+
         while index < len {
+            // Most of most frames is rows that did not change at all, and a
+            // row compared as one slice is far cheaper than its cells taken
+            // one at a time. Nothing is carried from one changed cell to the
+            // next across an unchanged one, so skipping a whole row of them
+            // here paints exactly what stepping through it would.
+            if index.is_multiple_of(width) && index + width <= len {
+                if let Some(front) = comparable {
+                    let row = index..index + width;
+                    if front.cells[row.clone()] == back.cells[row] {
+                        index += width;
+                        continue;
+                    }
+                }
+            }
+
             if unchanged(index) {
                 index += 1;
                 continue;
@@ -512,6 +529,50 @@ mod tests {
 
         assert!(out.starts_with(b"\x1b[1;1H"));
         assert!(out.windows(b"hello".len()).any(|window| window == b"hello"));
+    }
+
+    /// Rows that did not change are stepped over a row at a time. That must
+    /// paint what stepping over them a cell at a time did: the changed cells,
+    /// each said where it goes, and nothing for the rows between.
+    #[test]
+    fn flush_steps_over_unchanged_rows_and_paints_the_rest() {
+        let mut front = Surface::new(4, 5);
+        for (index, cell) in front.cells.iter_mut().enumerate() {
+            cell.ch = char::from(b'a' + u8::try_from(index % 26).expect("fits"));
+        }
+        let mut back = front.clone();
+        let plain = |ch| Cell::new(ch, Color::Reset, Color::Reset, CellAttrs::empty());
+        // The end of one row and the start of the next but one, with a whole
+        // unchanged row between them, and one more change two rows on.
+        back.set(3, 0, plain('X'));
+        back.set(0, 2, plain('Y'));
+        back.set(1, 2, plain('Z'));
+        back.set(2, 4, plain('W'));
+        let mut out = Vec::new();
+
+        DiffRenderer::with_color_mode(ColorMode::Truecolor)
+            .flush(&front, &back, &mut out)
+            .expect("flush should succeed");
+
+        assert_eq!(
+            String::from_utf8(out).expect("the frame is text"),
+            "\x1b[1;4H\x1b[0m\x1b[39m\x1b[49mX\x1b[3;1HYZ\x1b[5;3HW"
+        );
+    }
+
+    /// The same frame, whichever way its unchanged rows are found.
+    #[test]
+    fn a_frame_with_nothing_changed_paints_nothing() {
+        let mut front = Surface::new(6, 3);
+        front.set_char(1, 1, Cell::new('\u{754c}', Color::Red, Color::Reset, CellAttrs::BOLD), 6);
+        let back = front.clone();
+        let mut out = Vec::new();
+
+        DiffRenderer::with_color_mode(ColorMode::Truecolor)
+            .flush(&front, &back, &mut out)
+            .expect("flush should succeed");
+
+        assert!(out.is_empty(), "{:?}", String::from_utf8_lossy(&out));
     }
 
     /// The terminal draws a wide glyph across two columns and leaves its cursor
