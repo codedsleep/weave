@@ -41,7 +41,12 @@ impl KeyEncoder {
     /// the program did not ask to hear about, such as a release.
     pub fn encode(&mut self, terminal: &Terminal<'static>, key: &KeyEvent) -> Result<Vec<u8>, Error> {
         let mut bytes = Vec::new();
-        let Some(described) = describe(key) else {
+        // An error reading the flags is treated as none set: the legacy
+        // encoding is the one every program reads.
+        let legacy = terminal
+            .kitty_keyboard_flags()
+            .map_or(true, |flags| flags.is_empty());
+        let Some(described) = describe(key, legacy) else {
             return Ok(bytes);
         };
 
@@ -81,7 +86,8 @@ struct Described {
     unshifted: char,
 }
 
-fn describe(event: &KeyEvent) -> Option<Described> {
+/// Describe `event`, for a program reading the `legacy` encoding or not.
+fn describe(event: &KeyEvent, legacy: bool) -> Option<Described> {
     let mut mods = Mods::empty();
     mods.set(Mods::SHIFT, event.modifiers.contains(KeyModifiers::SHIFT));
     mods.set(Mods::ALT, event.modifiers.contains(KeyModifiers::ALT));
@@ -99,7 +105,13 @@ fn describe(event: &KeyEvent) -> Option<Described> {
     };
 
     Some(match event.code {
-        KeyCode::Char(ch) => character(ch, mods),
+        KeyCode::Char(ch) => match alias(ch, mods).filter(|_| legacy) {
+            Some(key) => Described {
+                mods: mods.difference(Mods::CTRL),
+                ..named(key)
+            },
+            None => character(ch, mods),
+        },
         KeyCode::Esc => named(Key::Escape),
         KeyCode::Enter => named(Key::Enter),
         KeyCode::Backspace => named(Key::Backspace),
@@ -122,6 +134,36 @@ fn describe(event: &KeyEvent) -> Option<Described> {
         KeyCode::F(number) => named(function_key(number)?),
         _ => return None,
     })
+}
+
+/// The key a control chord has always been another way of pressing.
+///
+/// Ctrl+I is Tab's byte, Ctrl+M is Enter's and Ctrl+[ is Escape's, and for as
+/// long as terminals sent only bytes nothing could tell the pairs apart. An
+/// outer terminal speaking the kitty protocol can, and reports the chord.
+/// libghostty would pass that distinction on to every program, as a `CSI u`
+/// sequence, including to programs that read only the legacy encoding: a
+/// shell that has never heard of it types `9;5u` where Enter was meant.
+///
+/// So this is the one place weave overrules the encoder. A program that has
+/// not asked for the kitty protocol is sent the key it has always been sent.
+/// One that has asked gets the chord, which is what asking is for. With Shift
+/// held the chord is left alone, as every other Ctrl+Shift+letter is.
+///
+/// A program can also ask to tell these apart with xterm's `modifyOtherKeys`,
+/// and that request cannot be read back from the emulator, so such a program
+/// is sent the legacy key too. It is no worse off than it was.
+fn alias(ch: char, mods: Mods) -> Option<Key> {
+    if !mods.contains(Mods::CTRL) || mods.contains(Mods::SHIFT) {
+        return None;
+    }
+
+    match ch {
+        'i' => Some(Key::Tab),
+        'm' => Some(Key::Enter),
+        '[' => Some(Key::Escape),
+        _ => None,
+    }
 }
 
 /// A key that types `ch`.
@@ -260,23 +302,25 @@ mod tests {
         assert_eq!(kitty(KeyCode::Char('c'), CTRL), "\\x1b[99;5u");
     }
 
-    /// Ctrl+I is Tab's byte, Ctrl+M is Enter's and Ctrl+[ is Escape's, which
-    /// is why no program could ever bind them separately. When the outer
-    /// terminal can tell them apart, so can the pane: they go out in the
-    /// `CSI u` form even to a program that asked for nothing.
-    ///
-    /// This is libghostty's choice, taken as it comes. A program that reads
-    /// only the legacy encoding sees a sequence it may not know where it used
-    /// to see a Tab.
+    /// Ctrl+I, Ctrl+M and Ctrl+[ have always been Tab, Enter and Escape. An
+    /// outer terminal that can tell them apart says so, and only a program
+    /// that asked to be told is. To any other, the `CSI u` form is noise: a
+    /// shell types `9;5u` at its prompt where Enter was pressed.
     #[test]
-    fn the_control_keys_that_alias_other_keys_are_told_apart() {
-        assert_eq!(legacy(KeyCode::Char('i'), CTRL), "\\x1b[105;5u");
-        assert_eq!(legacy(KeyCode::Char('m'), CTRL), "\\x1b[109;5u");
-        assert_eq!(legacy(KeyCode::Char('['), CTRL), "\\x1b[91;5u");
+    fn the_control_keys_that_alias_other_keys_are_told_apart_only_on_request() {
+        assert_eq!(legacy(KeyCode::Char('i'), CTRL), "\\t");
+        assert_eq!(legacy(KeyCode::Char('m'), CTRL), "\\r");
+        assert_eq!(legacy(KeyCode::Char('['), CTRL), "\\x1b");
+        // Alt still prefixes them, as it does the keys they stand for.
+        assert_eq!(legacy(KeyCode::Char('i'), CTRL | ALT), "\\x1b\\t");
+        assert_eq!(legacy(KeyCode::Char('m'), CTRL | ALT), "\\x1b\\r");
 
-        assert_eq!(legacy(KeyCode::Tab, NONE), "\\t");
-        assert_eq!(legacy(KeyCode::Enter, NONE), "\\r");
-        assert_eq!(legacy(KeyCode::Esc, NONE), "\\x1b");
+        assert_eq!(kitty(KeyCode::Char('i'), CTRL), "\\x1b[105;5u");
+        assert_eq!(kitty(KeyCode::Char('m'), CTRL), "\\x1b[109;5u");
+        assert_eq!(kitty(KeyCode::Char('['), CTRL), "\\x1b[91;5u");
+
+        // With Shift they are chords like any other Ctrl+Shift+letter.
+        assert_eq!(legacy(KeyCode::Char('i'), CTRL | SHIFT), "\\x1b[105;6u");
     }
 
     /// The legacy encoding has no control byte that carries Shift, so
