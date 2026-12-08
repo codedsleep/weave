@@ -169,6 +169,7 @@ pub async fn run_server(args: &Args) -> anyhow::Result<()> {
 
     let server = SessionServer::bind(&name)?;
     tracing::info!("session {name} listening on {}", server.path().display());
+    tracing::info!("emulating with libghostty-vt {}", crate::term::emulator::version());
     let (session_rx, socket_guard) = server.start();
 
     // Size is provisional until a client attaches and reports its terminal.

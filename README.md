@@ -26,7 +26,7 @@ https://github.com/user-attachments/assets/2ef50d88-3c2b-4500-9476-76b673094fce
 curl -fsSL https://raw.githubusercontent.com/codedsleep/wv/main/install.sh | sh
 ```
 
-Downloads the latest release binary, verifies its checksum and installs it to `/usr/local/bin` (asking for sudo) or `~/.local/bin` if root isn't available. The binaries are statically linked against musl, so no Rust toolchain and no runtime dependencies — x86_64 and aarch64.
+Downloads the latest release binary, verifies its checksum and installs it to `/usr/local/bin` (asking for sudo) or `~/.local/bin` if root isn't available. The binaries are statically linked against musl, so no Rust toolchain and no runtime dependencies. Releases are built for x86_64; other architectures build from source.
 
 ```sh
 ... | sh -s -- --dir ~/.local/bin   # install somewhere else
@@ -38,7 +38,7 @@ Prebuilt archives and `SHA256SUMS` are on the [releases page](https://github.com
 
 ### From source
 
-Requires Rust 1.75+.
+Requires Rust 1.96+ and [Zig](https://ziglang.org/download/) 0.17.x on `PATH`. The terminal emulator is [libghostty-vt](https://lib.ghostty.org/vt/), a C library compiled from Ghostty's source as part of the build, so the first build also needs `git` and network access to fetch it.
 
 ```sh
 cargo install --git https://github.com/codedsleep/wv --locked
@@ -248,6 +248,8 @@ wv exec --session main display-message -p '#{window_name}'
 
 ## Development
 
+Needs Zig 0.17.x on `PATH`, as building from source does.
+
 ```sh
 cargo test                     # unit + integration + insta snapshots
 cargo bench                    # criterion benches for the diff and compose hot paths
@@ -259,5 +261,5 @@ cargo clippy -- -D warnings    # pedantic-clean
 - [Hyprland](https://hypr.land) — motion-feel reference for the animation curves.
 - [Zellij](https://zellij.dev) — client/server session architecture reference.
 - [nord-tmux](https://github.com/nordtheme/tmux) — status bar design for the Nord theme.
-- [vt100](https://crates.io/crates/vt100) — VT escape sequence parser.
+- [libghostty-vt](https://lib.ghostty.org/vt/) — the terminal emulator behind every pane, through the [libghostty-vt](https://github.com/uzaaft/libghostty-rs) Rust crate.
 - [portable-pty](https://crates.io/crates/portable-pty) — PTY abstraction.

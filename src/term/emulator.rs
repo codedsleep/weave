@@ -50,6 +50,16 @@ use libghostty_vt::{Error, RenderState, Terminal};
 use crate::term::cell::{Cell, CellAttrs};
 use crate::term::surface::{char_width, Surface};
 
+/// The version of libghostty-vt this binary was built with.
+///
+/// Read from the library rather than from the build, so it is what is linked.
+/// A report of a pane drawn wrongly needs it before anything else.
+pub fn version() -> String {
+    libghostty_vt::build_info::version_string()
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// Where a pane's program has its cursor, in grid coordinates from the top
 /// left.
 ///
@@ -572,6 +582,13 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_linked_library_is_a_1_x_release() {
+        let version = super::version();
+
+        assert!(version.starts_with("1."), "{version}");
     }
 
     /// A theme only applies to a colour that reaches the outer terminal as an
