@@ -3,11 +3,12 @@
 Measured on 2026-12-08 with the harness in
 [`benches/multiplexers`](../benches/multiplexers/README.md). That README
 covers the method, the setup and how to rerun these. Raw samples are in
-[`benches/multiplexers/results`](../benches/multiplexers/results).
+[`benches/multiplexers/results`](../benches/multiplexers/results), one folder
+per wv version.
 
 | | Version |
 |---|---|
-| wv | 0.2.0 (`b69f0de`) |
+| wv | 0.2.1 (`fb00be7`, release binary) |
 | tmux | 3.8 (Fedora package) |
 | zellij | 0.46.1 (release musl binary) |
 | herdr | 0.9.5 (release binary) |
@@ -17,8 +18,8 @@ and every multiplexer were pinned to the P-cores (`--cpus 0-15`). The outer
 terminal was 200×50 with `TERM=xterm-256color`. Each multiplexer ran with its
 default configuration in a fresh sandboxed HOME, with first-run screens and
 update checks off. Startup, idle and the floods are 8 cold sessions each.
-Latency is 4 sessions of 300 keystrokes each, per variant. The multiplexer order alternated
-between repetitions.
+Latency is 4 sessions of 300 keystrokes each, per variant. The multiplexer
+order alternated between repetitions. Every test ran in one pass.
 
 ## Summary
 
@@ -28,15 +29,37 @@ between repetitions.
   and herdr. It also used the least multiplexer CPU in every flood.
 - **Startup:** wv and tmux tie at about 25 ms, more than 10× faster than zellij
   and herdr (about 300 ms).
-- **Memory:** wv and tmux are about 4 MB. herdr is about 25 MB and zellij
-  about 51 MB.
-- **Keystroke latency:** this is where wv trails tmux. Typing in place, wv
-  takes 1.24 ms from key to screen against tmux's 0.66 ms, with herdr at
-  1.33 ms and zellij at 1.75 ms. When every key scrolls the pane, wv takes
-  2.07 ms and tmux still 0.63 ms, while herdr rises to 8 ms and zellij to
-  19 ms. All of wv's numbers are far below a 60 Hz frame (16.7 ms).
-- **Idle CPU:** wv uses 0.55%, the most of the four. Its 160 fps frame timer
-  keeps firing with nothing animating. tmux sits at 0%.
+- **Memory:** wv is about 5 MB and tmux about 4 MB. herdr is about 25 MB and
+  zellij about 51 MB.
+- **Keystroke latency:** tmux is still the fastest, but wv is now second in
+  both tests. Typing in place, wv takes 1.01 ms from key to screen against
+  tmux's 0.63 ms, herdr's 1.34 ms and zellij's 1.79 ms. When every key
+  scrolls the pane, wv takes 1.31 ms and tmux 0.67 ms, while herdr rises to
+  8 ms and zellij to 19 ms. All of these except zellij's scrolling are well
+  under a 60 Hz frame (16.7 ms).
+- **Idle CPU:** wv and tmux both measure 0.00%, which is below the harness's
+  0.1% resolution. zellij uses 0.10% and herdr 0.25%.
+
+## Changes since v0.2.0
+
+v0.2.1 changed only latency and idle cost: PR #54 handled keystrokes faster
+and PR #55 stopped the frame timer when nothing is due. The tmux, zellij and
+herdr numbers stayed within a few percent of the v0.2.0 run, so the machine
+was in the same state for both.
+
+| wv | v0.2.0 | v0.2.1 |
+|---|---:|---:|
+| Latency, scrolling, p50 | 2.07 ms | **1.31 ms** |
+| Latency, scrolling, p99 | 2.59 ms | **1.73 ms** |
+| Latency, in place, p50 | 1.24 ms | **1.01 ms** |
+| Latency, in place, p99 | 1.76 ms | **1.42 ms** |
+| Idle CPU | 0.55% | **0.00%** |
+| Idle PSS | **4.1 MB** | 4.9 MB |
+| Startup | 24.3 ms | 23.5 ms |
+| Floods | | unchanged |
+
+The extra 0.8 MB is most likely the copy of each pane's cells that #54 keeps,
+so that a frame does not have to read every cell back from the emulator.
 
 ## Startup
 
@@ -45,25 +68,25 @@ Cold server, from the client's launch until the pane's first line is on screen.
 
 | | median | min | max | pane spawned |
 |---|---:|---:|---:|---:|
-| **wv** | **24.3 ms** | 22.0 | 27.3 | 13.3 ms |
-| tmux | 25.8 ms | 23.1 | 28.9 | 24.1 ms |
-| zellij | 294.9 ms | 283.1 | 349.1 | 283.2 ms |
-| herdr | 324.7 ms | 313.2 | 336.2 | 19.3 ms |
+| **wv** | **23.5 ms** | 22.0 | 28.0 | 11.6 ms |
+| tmux | 26.7 ms | 21.1 | 42.2 | 25.1 ms |
+| zellij | 301.7 ms | 289.2 | 321.7 | 290.8 ms |
+| herdr | 322.8 ms | 313.2 | 328.1 | 15.4 ms |
 
 herdr starts the pane at once, but its first frame comes about 300 ms later.
-zellij waits about 280 ms before starting the pane at all.
+zellij waits about 290 ms before starting the pane at all.
 
 ## Idle
 
 One pane with nothing printing, measured over 10 s. PSS covers the client and
-the server.
+the server. The CPU column has 0.1% resolution.
 
 | | CPU | bytes/s to terminal | PSS |
 |---|---:|---:|---:|
-| wv | 0.55% | 0 | 4.1 MB |
+| **wv** | **0.00%** | 0 | 4.9 MB |
 | **tmux** | **0.00%** | 0 | **3.9 MB** |
-| zellij | 0.20% | 12 | 50.9 MB |
-| herdr | 0.30% | 0 | 24.9 MB |
+| zellij | 0.10% | 12 | 50.8 MB |
+| herdr | 0.25% | 0 | 24.9 MB |
 
 ## Keystroke latency
 
@@ -76,24 +99,26 @@ on screen.
 
 | | p50 | p90 | p99 | max | input leg p50 | output leg p50 |
 |---|---:|---:|---:|---:|---:|---:|
-| wv | 2.07 ms | 2.37 | 2.59 | 3.10 | 0.43 | 1.65 |
-| **tmux** | **0.63 ms** | 0.90 | 0.96 | 1.03 | 0.31 | 0.33 |
-| zellij | 19.17 ms | 22.22 | 23.71 | 25.76 | 0.68 | 18.53 |
-| herdr | 8.11 ms | 8.56 | 8.84 | 10.51 | 0.72 | 7.42 |
+| wv | 1.31 ms | 1.59 | 1.73 | 1.86 | 0.46 | 0.85 |
+| **tmux** | **0.67 ms** | 0.92 | 1.00 | 1.05 | 0.33 | 0.34 |
+| zellij | 19.39 ms | 22.52 | 24.49 | 26.24 | 0.70 | 18.75 |
+| herdr | 8.26 ms | 8.67 | 8.94 | 9.22 | 0.79 | 7.49 |
 
 **Echo rewrites one line in place**, as typing at a prompt does.
 
 | | p50 | p90 | p99 | max | input leg p50 | output leg p50 |
 |---|---:|---:|---:|---:|---:|---:|
-| wv | 1.24 ms | 1.54 | 1.76 | 1.90 | 0.41 | 0.84 |
-| **tmux** | **0.66 ms** | 0.89 | 0.95 | 1.08 | 0.33 | 0.34 |
-| zellij | 1.75 ms | 2.14 | 2.45 | 3.13 | 0.65 | 1.09 |
-| herdr | 1.33 ms | 1.64 | 1.81 | 2.04 | 0.70 | 0.64 |
+| wv | 1.01 ms | 1.29 | 1.42 | 1.70 | 0.43 | 0.58 |
+| **tmux** | **0.63 ms** | 0.89 | 0.96 | 1.07 | 0.31 | 0.33 |
+| zellij | 1.79 ms | 2.18 | 2.47 | 3.18 | 0.68 | 1.11 |
+| herdr | 1.34 ms | 1.70 | 1.92 | 1.99 | 0.69 | 0.65 |
 
 Scrolling is what separates the four. tmux sends the terminal one scroll
-command and costs the same either way. wv marks every row dirty, so it re-reads
-the whole grid from the emulator, diffs it and repaints it, which adds about
-0.8 ms. herdr adds about 7 ms and zellij about 17 ms.
+command and costs the same either way. wv redraws the rows that moved instead
+of asking the terminal to scroll them, which adds about 0.3 ms. herdr adds
+about 7 ms and zellij about 17 ms. Most of wv's remaining gap to tmux is in
+the output leg (0.58 ms against 0.33 ms in place), the hop from the server
+through the client to the terminal.
 
 ## Floods
 
@@ -106,28 +131,28 @@ there is time for.
 
 | | end to end | MiB/s | sent to terminal | mux CPU | PSS after |
 |---|---:|---:|---:|---:|---:|
-| **wv** | **0.116 s** | 554 | 0.14 MiB | 0.19 s | 4.2 MB |
-| tmux | 0.916 s | 70 | 66.55 MiB | 0.91 s | 5.5 MB |
-| zellij | 0.197 s | 325 | 0.21 MiB | 0.40 s | 67.8 MB |
-| herdr | 0.323 s | 198 | 0.21 MiB | 0.38 s | 34.5 MB |
+| **wv** | **0.115 s** | 558 | 0.14 MiB | 0.20 s | 5.0 MB |
+| tmux | 0.928 s | 69 | 66.55 MiB | 0.92 s | 5.5 MB |
+| zellij | 0.198 s | 324 | 0.21 MiB | 0.39 s | 67.8 MB |
+| herdr | 0.322 s | 199 | 0.25 MiB | 0.37 s | 34.6 MB |
 
 ### Coloured (SGR on every word: 256-colour, truecolour, bold, italic, underline)
 
 | | end to end | MiB/s | sent to terminal | mux CPU | PSS after |
 |---|---:|---:|---:|---:|---:|
-| **wv** | **0.429 s** | 149 | 0.71 MiB | 0.50 s | 4.3 MB |
-| tmux | 2.985 s | 21 | 65.39 MiB | 2.98 s | 5.4 MB |
-| zellij | 0.642 s | 100 | 1.10 MiB | 0.83 s | 57.9 MB |
-| herdr | 1.281 s | 50 | 0.87 MiB | 1.40 s | 34.3 MB |
+| **wv** | **0.423 s** | 151 | 0.70 MiB | 0.49 s | 5.1 MB |
+| tmux | 2.996 s | 21 | 65.39 MiB | 2.98 s | 5.4 MB |
+| zellij | 0.643 s | 99 | 1.10 MiB | 0.83 s | 57.8 MB |
+| herdr | 1.284 s | 50 | 0.88 MiB | 1.42 s | 34.3 MB |
 
 ### Unicode (CJK, Hangul, emoji, box drawing, accented Latin)
 
 | | end to end | MiB/s | sent to terminal | mux CPU | PSS after |
 |---|---:|---:|---:|---:|---:|
-| **wv** | **0.197 s** | 324 | 0.68 MiB | 0.28 s | 4.2 MB |
-| tmux | 7.854 s | 8 | 67.75 MiB | 7.83 s | 7.5 MB |
-| zellij | 0.800 s | 80 | 0.95 MiB | 1.00 s | 65.1 MB |
-| herdr | 0.616 s | 104 | 1.00 MiB | 0.71 s | 34.7 MB |
+| **wv** | **0.196 s** | 326 | 0.68 MiB | 0.27 s | 5.0 MB |
+| tmux | 7.818 s | 8 | 67.75 MiB | 7.80 s | 7.5 MB |
+| zellij | 0.803 s | 80 | 0.96 MiB | 1.02 s | 65.1 MB |
+| herdr | 0.612 s | 105 | 1.09 MiB | 0.71 s | 34.8 MB |
 
 ### Full-screen TUI (3,000 full redraws on the alternate screen)
 
@@ -136,10 +161,10 @@ scales with the pane: about 29.5 MiB at wv's 198×47.
 
 | | end to end | MiB/s | sent to terminal | mux CPU | PSS after |
 |---|---:|---:|---:|---:|---:|
-| **wv** | **0.065 s** | 451 | 0.11 MiB | 0.11 s | 4.2 MB |
-| tmux | 0.434 s | 71 | 31.27 MiB | 0.42 s | 3.9 MB |
-| zellij | 0.081 s | 374 | 0.12 MiB | 0.17 s | 51.1 MB |
-| herdr | 0.171 s | 159 | 0.24 MiB | 0.23 s | 25.7 MB |
+| **wv** | **0.066 s** | 447 | 0.11 MiB | 0.11 s | 5.0 MB |
+| tmux | 0.437 s | 71 | 31.27 MiB | 0.43 s | 3.9 MB |
+| zellij | 0.086 s | 354 | 0.12 MiB | 0.18 s | 51.1 MB |
+| herdr | 0.172 s | 158 | 0.22 MiB | 0.24 s | 25.6 MB |
 
 ## Caveats
 
@@ -150,5 +175,9 @@ scales with the pane: about 29.5 MiB at wv's 198×47.
   tmux 200×49, zellij 200×48, herdr 173×49 (its sidebar).
 - **Scrollback.** wv keeps none, so its memory does not grow with output. tmux
   keeps 2,000 lines and zellij keeps 10,000.
+- **Machine state.** This desktop switches between a warm state and an
+  idle-cold one, and latency differs between them: tmux in place measures
+  about 0.25 ms warm and 0.6 ms cold. Both runs here were cold. Compare
+  latency only within one run, or between runs whose tmux numbers agree.
 - **Scope.** One pane and one client per session. There are no splits, no
   typing under load, and nothing over SSH.

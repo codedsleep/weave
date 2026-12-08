@@ -41,6 +41,8 @@ $MUXBENCH_DIR/venv/bin/python benches/multiplexers/bench.py \
 $MUXBENCH_DIR/venv/bin/python benches/multiplexers/summarize.py results.json
 ```
 
+Committed results go in `results/<wv version>/`, one folder per release.
+
 `--mux wv,tmux` limits the run to some multiplexers. `flood:unicode` (or
 `flood:ascii`, `flood:sgr`, `flood:fullscreen`) runs one flood only. Before
 measuring, each multiplexer is launched twice to warm up. That launch also

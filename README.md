@@ -258,6 +258,17 @@ cargo clippy -- -D warnings    # pedantic-clean
 
 [docs/benchmarks.md](docs/benchmarks.md) compares wv with tmux, zellij and herdr: startup, idle cost, keystroke latency and output floods. The harness that produced the numbers is in [benches/multiplexers](benches/multiplexers/README.md).
 
+Headline numbers for v0.2.1:
+
+| | wv | tmux | zellij | herdr |
+|---|---:|---:|---:|---:|
+| Startup | **23.5 ms** | 26.7 ms | 302 ms | 323 ms |
+| Idle CPU / memory | **0.00%** / 4.9 MB | **0.00%** / **3.9 MB** | 0.10% / 51 MB | 0.25% / 25 MB |
+| Keystroke to screen, typing (p50) | 1.01 ms | **0.63 ms** | 1.79 ms | 1.34 ms |
+| Keystroke to screen, scrolling (p50) | 1.31 ms | **0.67 ms** | 19.4 ms | 8.3 ms |
+| 64 MiB log flood | **0.12 s** | 0.93 s | 0.20 s | 0.32 s |
+| 64 MiB CJK/emoji flood | **0.20 s** | 7.82 s | 0.80 s | 0.61 s |
+
 ## Acknowledgements
 
 - [Hyprland](https://hypr.land) — motion-feel reference for the animation curves.
