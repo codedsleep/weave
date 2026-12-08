@@ -2695,8 +2695,13 @@ impl App {
 
     /// Send this frame to every client, each diffed against its own screen.
     fn flush_clients(&mut self) -> anyhow::Result<()> {
-        let back = &self.back;
+        let back = &mut self.back;
         let cursor = self.cursor;
+        // With one client and no screen of its own to draw, nothing else
+        // needs this frame once it is sent, so the client's record of its
+        // screen can take the frame itself rather than a copy of it. A whole
+        // screen copied on every keystroke is time the echo spends waiting.
+        let sole = self.clients.len() == 1 && !self.sink.is_attached();
 
         for client in &mut self.clients {
             client.buf.clear();
@@ -2725,10 +2730,16 @@ impl App {
                 let _ = client.frames.send(frame);
             }
 
-            // Each client needs its own copy of what it has now seen. The
-            // single-client path could swap buffers; with several, the price
-            // of correct per-client deltas is a copy each.
-            client.front.clone_from(back);
+            // Each client needs its own record of what it has now seen, and
+            // with several the price of correct per-client deltas is a copy
+            // each. The exchange is only for a record of the frame's own
+            // shape: what `back` is left holding is drawn over next frame,
+            // but its size is the size of the screen.
+            if sole && client.front.width == back.width && client.front.height == back.height {
+                std::mem::swap(&mut client.front, back);
+            } else {
+                client.front.clone_from(back);
+            }
         }
 
         Ok(())
@@ -4635,7 +4646,10 @@ impl App {
             std::mem::swap(&mut self.front, &mut self.back);
         }
 
-        self.back.clear();
+        // `back` is left as it is, holding this frame or the one before it:
+        // composing the next frame starts by clearing it, and clearing it
+        // here as well was a second pass over the whole screen on every
+        // frame.
         self.dirty = false;
 
         Ok(())
@@ -7562,6 +7576,80 @@ mod tests {
             matches!(second_rx.try_recv(), Ok(ServerToClient::Frame(_))),
             "the second client should get one too"
         );
+    }
+
+    /// The bytes of the next frame a client was sent.
+    fn next_frame(frames: &mut mpsc::UnboundedReceiver<ServerToClient>) -> Vec<u8> {
+        match frames.try_recv() {
+            Ok(ServerToClient::Frame(bytes)) => bytes,
+            other => panic!("expected a frame, got {other:?}"),
+        }
+    }
+
+    /// A lone client's record of its screen is handed the frame itself, not a
+    /// copy. It still has to be the frame: the next one is a delta against
+    /// it, and a delta against anything else leaves the screen wrong.
+    #[tokio::test]
+    async fn a_lone_clients_next_frame_is_only_what_changed() {
+        let (backend, _handle) = mock_backend(PaneId(2));
+        let mut app = App::with_backend_for_test(backend, 80, 24, PaneId(1));
+        let (client, mut frames) = client_channel();
+        app.attach_client(1, 80, 24, true, false, client).await;
+
+        let mut type_and_render = async |text: &[u8]| {
+            app.pane_mut(PaneId(1)).expect("the pane exists").process(text);
+            app.dirty = true;
+            app.tick(Duration::from_millis(16)).await.expect("a frame renders");
+        };
+
+        type_and_render(b"first").await;
+        let whole = next_frame(&mut frames);
+        type_and_render(b" second").await;
+        let delta = next_frame(&mut frames);
+        type_and_render(b"\r\nthird").await;
+        let another = next_frame(&mut frames);
+
+        let text = |frame: &[u8]| String::from_utf8_lossy(frame).into_owned();
+        assert!(text(&whole).contains("first"));
+        assert!(text(&delta).contains("second"), "{:?}", text(&delta));
+        assert!(!text(&delta).contains("first"), "{:?}", text(&delta));
+        assert!(text(&another).contains("third"), "{:?}", text(&another));
+        assert!(!text(&another).contains("second"), "{:?}", text(&another));
+        assert!(delta.len() < whole.len() / 4 && another.len() < whole.len() / 4);
+        // And what it holds is the screen as it now stands.
+        let record = &app.clients[0].front;
+        assert_eq!((record.width, record.height), (80, 24));
+        assert_eq!(record.get(1, 1).expect("cell exists").ch, 'f');
+        assert_eq!(record.get(1, 2).expect("cell exists").ch, 't');
+    }
+
+    /// With a second client watching, neither record may be the frame itself:
+    /// each is a delta against its own screen, and the frame is drawn over.
+    #[tokio::test]
+    async fn two_clients_each_get_only_what_changed() {
+        let (backend, _handle) = mock_backend(PaneId(2));
+        let mut app = App::with_backend_for_test(backend, 80, 24, PaneId(1));
+        let (first, mut first_rx) = client_channel();
+        let (second, mut second_rx) = client_channel();
+        app.attach_client(1, 80, 24, true, false, first).await;
+        app.attach_client(2, 80, 24, true, false, second).await;
+
+        for text in [&b"first"[..], b" second", b" third"] {
+            app.pane_mut(PaneId(1)).expect("the pane exists").process(text);
+            app.dirty = true;
+            app.tick(Duration::from_millis(16)).await.expect("a frame renders");
+        }
+
+        for frames in [&mut first_rx, &mut second_rx] {
+            let whole = next_frame(frames);
+            let second = String::from_utf8_lossy(&next_frame(frames)).into_owned();
+            let third = String::from_utf8_lossy(&next_frame(frames)).into_owned();
+
+            assert!(String::from_utf8_lossy(&whole).contains("first"));
+            assert!(second.contains("second") && !second.contains("first"), "{second:?}");
+            assert!(third.contains("third") && !third.contains("second"), "{third:?}");
+        }
+        assert_eq!(app.clients[0].front, app.clients[1].front);
     }
 
     #[tokio::test]
