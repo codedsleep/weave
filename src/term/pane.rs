@@ -134,6 +134,23 @@ impl Pane {
                 continue;
             };
 
+            // Nearly every row lands on cells that hold nothing wide: the
+            // surface was cleared for this frame and no pane has drawn there
+            // yet. Then there is no other half for `set` to look after, and
+            // the row can be copied across in one go.
+            if let (Some(span), Some(cells)) = (
+                surface.row_mut(dst_x, y, width),
+                cells.get(..usize::from(width)),
+            ) {
+                if span.iter().all(|cell| cell.is_narrow_ascii()) {
+                    span.copy_from_slice(cells);
+                    if let Some(last) = span.last_mut() {
+                        *last = clip_wide(*last, false);
+                    }
+                    continue;
+                }
+            }
+
             for (col, cell) in (0..width).zip(cells) {
                 let Some(x) = dst_x.checked_add(col) else {
                     continue;
@@ -229,6 +246,64 @@ mod tests {
         squeezed.resize(40, 10);
         squeezed.process(b"world\r\n");
         assert_eq!(squeezed.size(), (40, 10));
+    }
+
+    /// What `blit_into` has to come out as: every cell written through
+    /// `Surface::set`, which is what looks after the other half of a wide
+    /// character it lands on.
+    fn blit_cell_by_cell(pane: &Pane, surface: &mut Surface, rect: Rect) {
+        let (cols, rows) = pane.size();
+        let (width, height) = (cols.min(rect.w), rows.min(rect.h));
+
+        for row in 0..height {
+            for col in 0..width {
+                let mut cell = pane.cell(col, row).expect("cell is on the grid");
+                if col + 1 == width && char_width(cell.ch) == 2 {
+                    cell.ch = ' ';
+                }
+                surface.set(rect.x + col, rect.y + row, cell);
+            }
+        }
+    }
+
+    proptest! {
+        /// A row is copied across whole when nothing wide is in its way, and
+        /// written cell by cell when something is. Which of the two a row
+        /// got must not show: over a clear surface, over another pane's wide
+        /// characters, clipped, and hanging off the surface's edge.
+        #[test]
+        fn a_row_copied_whole_lands_as_one_written_cell_by_cell(
+            under in proptest::collection::vec(0_usize..5, 1..12),
+            over in proptest::collection::vec(0_usize..5, 1..12),
+            (x, y, w, h) in (0_u16..14, 0_u16..8, 0_u16..14, 0_u16..8),
+        ) {
+            const TEXT: [&str; 5] = [
+                "plain ascii text ",
+                "\u{754c}\u{754c}\u{754c} ",
+                "a\u{754c}b\u{1f600}c ",
+                "\u{2500}\u{2502}\u{250c} ",
+                "\r\n",
+            ];
+            let write = |pane: &mut Pane, picks: &[usize]| {
+                for pick in picks {
+                    pane.process(TEXT[*pick].as_bytes());
+                }
+            };
+            let mut below = Pane::new(PaneId(1), 16, 8);
+            write(&mut below, &under);
+            let mut pane = Pane::new(PaneId(2), 12, 6);
+            write(&mut pane, &over);
+            let rect = Rect { x, y, w, h };
+
+            let mut copied = Surface::new(16, 8);
+            below.cells_into(&mut copied, 0, 0);
+            let mut written = copied.clone();
+
+            pane.blit_into(&mut copied, rect);
+            blit_cell_by_cell(&pane, &mut written, rect);
+
+            prop_assert_eq!(copied, written);
+        }
     }
 
     /// Not just the first byte: wrapping and scrolling are what actually

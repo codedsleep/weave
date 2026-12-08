@@ -103,6 +103,17 @@ impl Surface {
         2
     }
 
+    /// The `width` cells of row `y` starting at column `x`, when all of them
+    /// are on the surface.
+    pub fn row_mut(&mut self, x: u16, y: u16, width: u16) -> Option<&mut [Cell]> {
+        if y >= self.height || x.checked_add(width)? > self.width {
+            return None;
+        }
+
+        let start = usize::from(y) * usize::from(self.width) + usize::from(x);
+        self.cells.get_mut(start..start + usize::from(width))
+    }
+
     pub fn get(&self, x: u16, y: u16) -> Option<&Cell> {
         self.index(x, y).map(|index| &self.cells[index])
     }
