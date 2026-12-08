@@ -1,10 +1,11 @@
-//! The terminal emulator behind a pane, and the only file that knows which
-//! one it is.
+//! The terminal emulator behind a pane.
 //!
 //! Emulation is libghostty-vt: the terminal core of Ghostty, as a C library.
-//! It parses a program's output, keeps the screen, and answers the queries a
-//! program blocks on. Everything else in weave talks to [`Emulator`] and sees
-//! weave's own types, so no libghostty type is named outside this module.
+//! It parses a program's output, keeps the screen, answers the queries a
+//! program blocks on, and spells the keys a program is sent. Everything else
+//! in weave talks to [`Emulator`] and sees weave's own types. No libghostty
+//! type is named outside this module and [`crate::term::keys`], which holds
+//! the key encoding and is reached only through here.
 //!
 //! # The mirror
 //!
@@ -48,6 +49,7 @@
 
 use std::cell::{Cell as Flag, Ref, RefCell};
 
+use crossterm::event::KeyEvent;
 use crossterm::style::Color;
 use libghostty_vt::color::{PaletteIndex, Rgb};
 use libghostty_vt::effect::{
@@ -61,6 +63,7 @@ use libghostty_vt::style::{Id as StyleId, Style, StyleColor, Underline};
 use libghostty_vt::{Error, RenderState, Terminal};
 
 use crate::term::cell::{Cell, CellAttrs};
+use crate::term::keys::KeyEncoder;
 use crate::term::surface::{char_width, Surface};
 
 /// The version of libghostty-vt this binary was built with.
@@ -132,6 +135,7 @@ impl OnXtversion for Effects {
 
 pub struct Emulator {
     terminal: Terminal<'static>,
+    keys: KeyEncoder,
     /// The grid's size, kept here so that asking for it reads nothing.
     cols: u16,
     rows: u16,
@@ -182,6 +186,7 @@ impl Emulator {
 
         Ok(Self {
             terminal,
+            keys: KeyEncoder::new()?,
             cols,
             rows,
             mirror: RefCell::new(Mirror {
@@ -260,6 +265,18 @@ impl Emulator {
             .ok()
             .and_then(|title| std::str::from_utf8(title).ok())
             .unwrap_or_default()
+    }
+
+    /// The bytes a key sends to this terminal's program, in whatever encoding
+    /// the program has asked for. `None` when the key sends nothing.
+    pub fn encode_key(&mut self, key: &KeyEvent) -> Option<Vec<u8>> {
+        match self.keys.encode(&self.terminal, key) {
+            Ok(bytes) => (!bytes.is_empty()).then_some(bytes),
+            Err(error) => {
+                tracing::warn!("a key could not be encoded: {error}");
+                None
+            }
+        }
     }
 
     /// The kitty keyboard flags in effect, zero for the legacy encoding.

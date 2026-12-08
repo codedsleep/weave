@@ -5,6 +5,8 @@ pub mod cell;
 #[allow(dead_code)]
 pub mod emulator;
 #[allow(dead_code)]
+pub mod keys;
+#[allow(dead_code)]
 pub mod pane;
 #[allow(dead_code)]
 pub mod surface;

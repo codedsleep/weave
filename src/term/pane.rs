@@ -9,6 +9,8 @@
 //! however many times the pane was written in between. See
 //! [`crate::term::emulator`] for why, and for which requests a pane answers.
 
+use crossterm::event::KeyEvent;
+
 use crate::backend::PaneId;
 use crate::layout::geometry::Rect;
 use crate::term::cell::Cell;
@@ -67,6 +69,17 @@ impl Pane {
     /// Zero means it asked for nothing, and its keys get the legacy encoding.
     pub fn keyboard_flags(&self) -> u8 {
         self.emulator.keyboard_flags()
+    }
+
+    /// The bytes `key` sends to this pane's program, or `None` if it sends
+    /// nothing.
+    ///
+    /// Encoded against what the program asked of its terminal — the kitty
+    /// keyboard protocol, application cursor keys and the rest — so a program
+    /// that negotiated an encoding gets the keys it negotiated and one that
+    /// did not is unaffected.
+    pub fn encode_key(&mut self, key: &KeyEvent) -> Option<Vec<u8>> {
+        self.emulator.encode_key(key)
     }
 
     /// Feed pane output to the emulator, returning any bytes owed back to it.

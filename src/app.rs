@@ -23,7 +23,6 @@ use crate::command::{
 };
 use crate::config::{Config, Options, ThemeConfig};
 use crate::format::{expand as expand_format_impl, Variables};
-use crate::input;
 use crate::input::keymap::{format_key, Binding, Keymap, Leader, PREFIX_TABLE, ROOT_TABLE};
 use crate::input::keys::parse_binding_key;
 use crate::layout::geometry::{Direction, FRect, Rect, Split};
@@ -4085,11 +4084,10 @@ impl App {
         literal: bool,
     ) -> Result<(), ExecuteError> {
         let mut bytes = Vec::new();
-        let flags = self.keyboard_flags(pane);
 
         for key in keys {
             match (literal, crate::input::keys::parse_key_name(key)) {
-                (false, Some(event)) => match crate::input::encode_with(&event, flags) {
+                (false, Some(event)) => match self.encode_key(pane, &event) {
                     Some(encoded) => bytes.extend(encoded),
                     None => {
                         return Err(Rejected::new(format!(
@@ -4418,8 +4416,7 @@ impl App {
         // Encoded against what the focused pane's program asked for, so a
         // program that negotiated the kitty keyboard protocol gets the keys it
         // negotiated and one that did not is unaffected.
-        let flags = self.keyboard_flags(focused);
-        if let Some(bytes) = input::encode_with(&key, flags) {
+        if let Some(bytes) = self.encode_key(focused, &key) {
             if let Err(error) = self.backend.write(focused, &bytes).await {
                 tracing::warn!("failed to write input to pane: {error:#}");
             }
@@ -4880,10 +4877,10 @@ impl App {
         self.panes.iter_mut().find(|pane| pane.id() == id)
     }
 
-    /// The kitty keyboard flags a pane's program negotiated, or none if the
-    /// pane is gone.
-    fn keyboard_flags(&self, id: PaneId) -> u8 {
-        self.pane(id).map_or(0, Pane::keyboard_flags)
+    /// The bytes `key` sends to a pane's program, or `None` if it sends
+    /// nothing or the pane is gone.
+    fn encode_key(&mut self, id: PaneId, key: &crossterm::event::KeyEvent) -> Option<Vec<u8>> {
+        self.pane_mut(id)?.encode_key(key)
     }
 
     fn remove_pane(&mut self, id: PaneId) {
@@ -5535,11 +5532,12 @@ mod tests {
             .await
             .expect("send-keys succeeds");
 
-        let typed_enter = crate::input::encode(&crossterm::event::KeyEvent::new(
-            crossterm::event::KeyCode::Enter,
-            crossterm::event::KeyModifiers::NONE,
-        ))
-        .expect("Enter encodes");
+        let typed_enter = crate::term::pane::Pane::new(PaneId(9), 80, 24)
+            .encode_key(&crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            ))
+            .expect("Enter encodes");
         let mut expected = b"echo".to_vec();
         expected.extend(typed_enter);
 

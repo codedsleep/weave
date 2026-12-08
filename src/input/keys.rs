@@ -3,7 +3,8 @@
 //! `send-keys C-c` has to put the same byte on the PTY that pressing Ctrl-C
 //! would. Rather than write a second encoder, this parses a tmux key name into
 //! the same [`KeyEvent`] the terminal would deliver and hands it to
-//! [`crate::input::encode`] — so typed and scripted keys cannot drift apart.
+//! [`crate::term::pane::Pane::encode_key`] — so typed and scripted keys cannot
+//! drift apart.
 //!
 //! Modifier prefixes stack in any order: `C-` (or `^`) for control, `M-` (or
 //! `Alt-`) for meta, `S-` for shift. Names are matched case-insensitively.
@@ -130,11 +131,15 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     use super::parse_key_name;
-    use crate::input::encode;
+    use crate::backend::PaneId;
+    use crate::term::pane::Pane;
 
+    /// What the key sends to a program that has asked nothing of its terminal.
     fn bytes(name: &str) -> Vec<u8> {
         let key = parse_key_name(name).expect("key name parses");
-        encode(&key).expect("key encodes")
+        Pane::new(PaneId(1), 80, 24)
+            .encode_key(&key)
+            .expect("key encodes")
     }
 
     #[test]
