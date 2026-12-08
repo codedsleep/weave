@@ -1,83 +1,38 @@
-//! `Pane` wrapping vt100 parser.
-
-use crossterm::style::Color as TermColor;
+//! `Pane`: one program's terminal, as the rest of weave sees it.
+//!
+//! A pane is an id, an [`Emulator`] and a flag saying whether it has changed
+//! since it was last drawn. The emulator does the terminal's work — parsing
+//! output, keeping the screen, answering queries, tracking the keyboard
+//! protocol — and keeps a copy of its grid in weave's own cells, refreshed by
+//! the first read after a write. So everything here that reads the screen
+//! takes `&self`, and a frame costs one pass over the rows that changed
+//! however many times the pane was written in between. See
+//! [`crate::term::emulator`] for why, and for which requests a pane answers.
 
 use crate::backend::PaneId;
 use crate::layout::geometry::Rect;
-use crate::term::cell::{Cell, CellAttrs};
-use crate::term::query::{self, KeyboardRequest, QueryScanner, Segment};
-use crate::term::surface::Surface;
+use crate::term::cell::Cell;
+use crate::term::emulator::Emulator;
+use crate::term::surface::{char_width, Surface};
+
+pub use crate::term::emulator::CursorPos;
 
 pub struct Pane {
     id: PaneId,
-    parser: vt100::Parser,
-    scanner: QueryScanner,
-    keyboard: KeyboardStack,
+    emulator: Emulator,
     dirty: bool,
 }
 
-/// How deep the kitty keyboard flag stack goes before the oldest entry is
-/// dropped. The protocol leaves the limit to the terminal; this is kitty's.
-const KEYBOARD_STACK_LIMIT: usize = 16;
-
-/// A pane's kitty keyboard flag stack.
+/// The smallest grid a pane's emulator is given, in either direction.
 ///
-/// Empty means no enhancements, which is the legacy encoding every program
-/// understands. Programs push what they want and pop it on the way out.
-#[derive(Debug, Default)]
-struct KeyboardStack {
-    entries: Vec<u8>,
-}
-
-impl KeyboardStack {
-    /// The flags in effect, which is the top of the stack or nothing.
-    fn flags(&self) -> u8 {
-        self.entries.last().copied().unwrap_or(0)
-    }
-
-    fn apply(&mut self, request: KeyboardRequest) {
-        match request {
-            // Handled by the caller, which owns the PTY to answer down.
-            KeyboardRequest::Report => {}
-            KeyboardRequest::Push(flags) => {
-                if self.entries.len() >= KEYBOARD_STACK_LIMIT {
-                    self.entries.remove(0);
-                }
-                self.entries.push(flags);
-            }
-            KeyboardRequest::Pop(count) => {
-                let count = usize::from(count).min(self.entries.len());
-                self.entries.truncate(self.entries.len() - count);
-            }
-            // A set with nothing pushed still has to land somewhere, so it
-            // starts the stack rather than being dropped.
-            KeyboardRequest::Set { flags, mode } => {
-                let current = self.flags();
-                let next = match mode {
-                    // 1: replace, 2: set the named bits, 3: clear them.
-                    2 => current | flags,
-                    3 => current & !flags,
-                    _ => flags,
-                };
-                match self.entries.last_mut() {
-                    Some(top) => *top = next,
-                    None => self.entries.push(next),
-                }
-            }
-        }
-    }
-}
-
-/// The smallest grid vt100 survives, in either direction.
-///
-/// Below this it panics rather than clips, and it takes the whole session with
-/// it: a one-row grid underflows when text wraps, because it subtracts the
-/// scrolled rows from a cursor that has nowhere to scroll to, and a one-column
-/// grid underflows on the width of a wide character. Neither is reachable by
-/// asking politely — 0.15.2 has no fallible resize.
+/// An emulator cannot have no rows or no columns, and a pane can: squeezed
+/// down to its own border it has no content area left. The floor is two
+/// rather than one because `App::resize_pane` uses this same constant as the
+/// smallest size it tells a PTY, and programs handed a one-cell terminal fare
+/// worse than programs handed a slightly wrong one.
 pub const MIN_GRID: u16 = 2;
 
-/// Hold a pane's emulator to a size vt100 can represent.
+/// Hold a pane's emulator to a size it can represent.
 ///
 /// A pane squeezed down to its own border has no content area left, and
 /// `Rect::content` saturates that to zero — so this is reached by nothing more
@@ -93,12 +48,16 @@ const fn drawable(extent: u16) -> u16 {
 }
 
 impl Pane {
+    /// # Panics
+    ///
+    /// If the emulator cannot be created. The size is held to one it accepts,
+    /// which leaves running out of memory, and there is no pane to hand back
+    /// without one.
     pub fn new(id: PaneId, cols: u16, rows: u16) -> Self {
         Self {
             id,
-            parser: vt100::Parser::new(drawable(rows), drawable(cols), 0),
-            scanner: QueryScanner::default(),
-            keyboard: KeyboardStack::default(),
+            emulator: Emulator::new(drawable(cols), drawable(rows))
+                .expect("allocating a pane's terminal emulator"),
             dirty: true,
         }
     }
@@ -107,7 +66,7 @@ impl Pane {
     ///
     /// Zero means it asked for nothing, and its keys get the legacy encoding.
     pub fn keyboard_flags(&self) -> u8 {
-        self.keyboard.flags()
+        self.emulator.keyboard_flags()
     }
 
     /// Feed pane output to the emulator, returning any bytes owed back to it.
@@ -116,42 +75,31 @@ impl Pane {
     /// DA1 probe is answered — so the caller must write the returned bytes to
     /// the pane's PTY.
     pub fn process(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let mut replies = Vec::new();
-
-        for segment in self.scanner.feed(bytes) {
-            match segment {
-                Segment::Data(data) => self.parser.process(&data),
-                Segment::Query(kind) => {
-                    // Answered against the cursor as of this point in the
-                    // stream, which is what the program asked about.
-                    let (row, col) = self.parser.screen().cursor_position();
-                    replies.extend_from_slice(&query::reply(kind, row, col));
-                }
-                Segment::Keyboard(request) => {
-                    self.keyboard.apply(request);
-                    if matches!(request, KeyboardRequest::Report) {
-                        replies.extend_from_slice(&query::keyboard_reply(self.keyboard.flags()));
-                    }
-                }
-            }
-        }
-
+        let replies = self.emulator.feed(bytes);
         self.dirty = true;
 
         replies
     }
 
-    pub fn screen(&self) -> &vt100::Screen {
-        self.parser.screen()
-    }
-
     pub fn title(&self) -> Option<&str> {
-        let title = self.screen().title();
+        let title = self.emulator.title();
         if title.is_empty() {
             None
         } else {
             Some(title)
         }
+    }
+
+    /// Where the pane's program has its cursor, in grid coordinates.
+    ///
+    /// `None` when the program hid it.
+    pub fn cursor(&self) -> Option<CursorPos> {
+        self.emulator.cursor()
+    }
+
+    /// One cell of the visible grid.
+    pub fn cell(&self, col: u16, row: u16) -> Option<Cell> {
+        self.emulator.mirror().grid().get(col, row).copied()
     }
 
     /// Draw the pane's grid into `surface` at `rect`, clipped to it.
@@ -161,44 +109,40 @@ impl Pane {
     /// neighbours. Compared with rendering into a scratch surface and blitting,
     /// this saves an allocation and a full copy of the grid on every frame.
     pub fn blit_into(&self, surface: &mut Surface, rect: Rect) {
-        let (rows, cols) = self.screen().size();
-        let screen = self.screen();
-        let width = cols.min(rect.w);
-        let height = rows.min(rect.h);
+        let (cols, rows) = self.size();
 
-        for row in 0..height {
-            let Some(y) = rect.y.checked_add(row) else {
-                continue;
-            };
-
-            for col in 0..width {
-                let Some(x) = rect.x.checked_add(col) else {
-                    continue;
-                };
-
-                if let Some(cell) = screen.cell(row, col) {
-                    surface.set(x, y, map_cell(cell, col + 1 < width));
-                }
-            }
-        }
+        self.draw(surface, rect.x, rect.y, cols.min(rect.w), rows.min(rect.h));
     }
 
     pub fn cells_into(&self, surface: &mut Surface, dst_x: u16, dst_y: u16) {
-        let (rows, cols) = self.screen().size();
+        let (cols, rows) = self.size();
 
-        for row in 0..rows {
+        self.draw(surface, dst_x, dst_y, cols, rows);
+    }
+
+    /// Copy the top-left `width` by `height` of the grid to `(dst_x, dst_y)`.
+    fn draw(&self, surface: &mut Surface, dst_x: u16, dst_y: u16, width: u16, height: u16) {
+        let mirror = self.emulator.mirror();
+        let grid = mirror.grid();
+        let stride = usize::from(grid.width);
+        if stride == 0 || width == 0 {
+            return;
+        }
+
+        for (row, cells) in (0..height).zip(grid.cells.chunks_exact(stride)) {
             let Some(y) = dst_y.checked_add(row) else {
                 continue;
             };
 
-            for col in 0..cols {
+            for (col, cell) in (0..width).zip(cells) {
                 let Some(x) = dst_x.checked_add(col) else {
                     continue;
                 };
 
-                if let Some(cell) = self.screen().cell(row, col) {
-                    surface.set(x, y, map_cell(cell, col + 1 < cols));
-                }
+                // Written through `set` rather than copied, so that a wide
+                // character already on the surface has its other half
+                // blanked when this lands on one of them.
+                surface.set(x, y, clip_wide(*cell, col + 1 < width));
             }
         }
     }
@@ -209,28 +153,23 @@ impl Pane {
     /// command returns that command's output rather than it plus twenty empty
     /// rows. There is no scrollback, so this is the whole of what can be read.
     pub fn capture_lines(&self) -> Vec<String> {
-        let (_, cols) = self.screen().size();
-        let mut lines: Vec<String> = self
-            .screen()
-            .rows(0, cols)
-            .map(|row| row.trim_end().to_owned())
-            .collect();
+        let mirror = self.emulator.mirror();
+        let lines = mirror.lines();
+        let used = lines
+            .iter()
+            .rposition(|line| !line.is_empty())
+            .map_or(0, |last| last + 1);
 
-        while lines.last().is_some_and(String::is_empty) {
-            lines.pop();
-        }
-
-        lines
+        lines[..used].to_vec()
     }
 
     /// The emulator grid's `(cols, rows)`.
-    pub fn size(&self) -> (u16, u16) {
-        let (rows, cols) = self.screen().size();
-        (cols, rows)
+    pub const fn size(&self) -> (u16, u16) {
+        self.emulator.size()
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        self.parser.set_size(drawable(rows), drawable(cols));
+        self.emulator.resize(drawable(cols), drawable(rows));
         self.dirty = true;
     }
 
@@ -247,68 +186,34 @@ impl Pane {
     }
 }
 
-/// Map one emulator cell for drawing.
+/// One grid cell as it is drawn at the edge of a clip.
 ///
 /// `room_for_wide` is whether the column to the right is still inside the
 /// pane. A wide character straddling the clip edge would spill its second half
 /// over the border and into the neighbouring pane, so it is drawn as a blank
 /// instead — the same as a character clipped away entirely.
-fn map_cell(cell: &vt100::Cell, room_for_wide: bool) -> Cell {
-    // `vt100::Cell::contents` allocates a `String` on every call, blank cells
-    // included. Most of a screen is blank, and this runs once per cell per
-    // frame, so the empty case has to stay off the allocator.
-    let ch = if cell.is_wide_continuation() {
-        // The emulator holds a wide character's second column as a cell with
-        // no contents. Drawn as a blank it would be one column too many, since
-        // the glyph in front of it already covers this one.
-        Cell::CONTINUATION
-    } else if !cell.has_contents() || (cell.is_wide() && !room_for_wide) {
-        ' '
+fn clip_wide(cell: Cell, room_for_wide: bool) -> Cell {
+    if !room_for_wide && char_width(cell.ch) == 2 {
+        Cell { ch: ' ', ..cell }
     } else {
-        cell.contents().chars().next().unwrap_or(' ')
-    };
-
-    Cell::new(
-        ch,
-        map_color(cell.fgcolor()),
-        map_color(cell.bgcolor()),
-        map_attrs(cell),
-    )
-}
-
-fn map_color(color: vt100::Color) -> TermColor {
-    match color {
-        vt100::Color::Default => TermColor::Reset,
-        vt100::Color::Idx(index) => TermColor::AnsiValue(index),
-        vt100::Color::Rgb(r, g, b) => TermColor::Rgb { r, g, b },
+        cell
     }
-}
-
-fn map_attrs(cell: &vt100::Cell) -> CellAttrs {
-    let mut attrs = CellAttrs::empty();
-
-    attrs.set(CellAttrs::BOLD, cell.bold());
-    attrs.set(CellAttrs::ITALIC, cell.italic());
-    attrs.set(CellAttrs::UNDERLINE, cell.underline());
-    attrs.set(CellAttrs::REVERSE, cell.inverse());
-
-    attrs
 }
 
 #[cfg(test)]
 mod tests {
     use crossterm::style::Color;
 
-    use super::Pane;
+    use super::{CursorPos, Pane};
     use crate::backend::PaneId;
     use crate::layout::geometry::Rect;
     use crate::term::cell::Cell;
     use crate::term::surface::Surface;
 
     /// `split-window -l 10%` on a short window leaves the new pane smaller than
-    /// its own border, and `Rect::content` saturates that to nothing. vt100
-    /// assumes the cursor sits on a real row and `unwrap`s to get there, so a
-    /// zero-row pane took the whole session down on the shell's first byte.
+    /// its own border, and `Rect::content` saturates that to nothing. A pane
+    /// with no rows once took the whole session down on the shell's first
+    /// byte.
     #[test]
     fn a_pane_with_no_room_left_still_takes_output() {
         let mut collapsed = Pane::new(PaneId(1), 0, 0);
@@ -348,15 +253,10 @@ mod tests {
         hvp.process(b"\x1b[3;5fX");
         cup.process(b"\x1b[3;5HX");
 
-        assert_eq!(hvp.screen().cursor_position(), (2, 5));
-        assert_eq!(
-            hvp.screen().cell(2, 4).expect("cell exists").contents(),
-            "X"
-        );
-        assert_eq!(
-            hvp.screen().contents_formatted(),
-            cup.screen().contents_formatted()
-        );
+        assert_eq!(hvp.cursor(), Some(CursorPos { col: 5, row: 2 }));
+        assert_eq!(hvp.cell(4, 2).map(|cell| cell.ch), Some('X'));
+        assert_eq!(hvp.capture_lines(), cup.capture_lines());
+        assert_eq!(hvp.capture_lines(), ["", "", "    X"]);
     }
 
     #[test]
@@ -383,7 +283,7 @@ mod tests {
     }
 
     /// A wide character is two columns in the emulator too, and the second one
-    /// has no contents. Drawn as a blank it is one column too many, and every
+    /// has no character. Drawn as a blank it is one column too many, and every
     /// cell after it on the row lands one to the right — which is the smear a
     /// prompt full of nerd-font glyphs used to leave down the screen.
     #[test]
@@ -512,18 +412,18 @@ mod tests {
     }
 
     /// The stack is bounded, and overflowing it drops the oldest entry rather
-    /// than growing without limit on a program that never pops.
+    /// than growing without limit on a program that never pops. How deep it
+    /// goes is the emulator's business; that it survives and empties is ours.
     #[test]
     fn an_overflowing_keyboard_stack_drops_its_oldest_entry() {
         let mut pane = Pane::new(PaneId(1), 80, 24);
 
-        for _ in 0..super::KEYBOARD_STACK_LIMIT + 4 {
+        for _ in 0..64 {
             pane.process(b"\x1b[>1u");
         }
         assert_eq!(pane.keyboard_flags(), 1);
 
-        // Exactly the limit is left, so that many pops empties it.
-        for _ in 0..super::KEYBOARD_STACK_LIMIT {
+        for _ in 0..64 {
             pane.process(b"\x1b[<1u");
         }
 

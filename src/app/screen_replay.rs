@@ -334,6 +334,6 @@ async fn print_pane_size() {
     let mut app = app(120, 32);
     let (_c, frames) = Replay::new(120, 32);
     app.attach_client(1, 120, 32, true, false, frames).await;
-    let (rows, cols) = app.pane(PaneId(1)).expect("pane").screen().size();
+    let (cols, rows) = app.pane(PaneId(1)).expect("pane").size();
     println!("PANE GRID: {cols}x{rows}");
 }

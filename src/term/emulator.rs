@@ -12,11 +12,18 @@
 //! it takes its panes by shared reference. Reading the library per cell per
 //! frame would mean a foreign call for each of them, through an iterator that
 //! has to be borrowed mutably. So the emulator keeps a plain copy of the
-//! visible grid in weave's own [`Cell`] model, and refreshes it at the end of
-//! every write from the rows libghostty reports as changed. Reads are then
-//! slice lookups.
+//! visible grid in weave's own [`Cell`] model, along with each row as text for
+//! `capture-pane`, and reads are slice lookups.
 //!
-//! The copy also carries each row as text, for `capture-pane`, and the cursor.
+//! The copy is brought up to date by the first read after a write, not by the
+//! write. A program that floods its terminal is read from many times between
+//! two frames, and refreshing on each read costs more than parsing it does;
+//! refreshed on demand, however much arrived between two frames costs one
+//! pass over the rows that changed, and a pane nobody is looking at costs
+//! none. That puts the copy behind a `RefCell`, so that a reader holding
+//! `&self` can refresh it. A pane already belongs to one thread, so nothing
+//! is given up for it, and [`Emulator::mirror`] is the only place that
+//! borrows it mutably.
 //!
 //! # Effects
 //!
@@ -26,6 +33,8 @@
 //! colour scheme — is left without a handler, which libghostty treats as the
 //! request being ignored. Silence is how a terminal says "unsupported", and
 //! weave forwards none of those to the terminal it is drawn in.
+
+use std::cell::{Cell as Flag, Ref, RefCell};
 
 use crossterm::style::Color;
 use libghostty_vt::color::{PaletteIndex, Rgb};
@@ -91,20 +100,31 @@ impl OnDeviceAttributes for Effects {
 
 pub struct Emulator {
     terminal: Terminal<'static>,
+    /// The grid's size, kept here so that asking for it reads nothing.
+    cols: u16,
+    rows: u16,
+    mirror: RefCell<Mirror>,
+    /// Whether the terminal has changed since the mirror last read it.
+    stale: Flag<bool>,
+    /// Whether a failed refresh has been reported, so a pane that cannot be
+    /// read says so once rather than on every frame.
+    faulted: Flag<bool>,
+}
+
+/// weave's copy of a terminal's visible screen. See the module documentation.
+pub struct Mirror {
     render: RenderState<'static>,
     rows: RowIterator<'static>,
     cells: CellIterator<'static>,
-    /// weave's copy of the visible grid, one cell per column.
+    /// One cell per column.
     grid: Surface,
     /// Each row as plain text, trailing blanks trimmed.
     lines: Vec<String>,
-    cursor: Option<CursorPos>,
-    title: String,
     /// Reused for reading one cell's grapheme cluster.
     cluster: String,
-    /// Whether a failed refresh has been reported, so a pane that cannot be
-    /// read says so once rather than on every write.
-    faulted: bool,
+    /// How many times the terminal has been read.
+    #[cfg(test)]
+    refreshes: usize,
 }
 
 impl Emulator {
@@ -127,21 +147,23 @@ impl Emulator {
             .with_on_pty_write()?
             .with_on_device_attributes()?;
 
-        let mut emulator = Self {
+        Ok(Self {
             terminal,
-            render: RenderState::new()?,
-            rows: RowIterator::new()?,
-            cells: CellIterator::new()?,
-            grid: Surface::new(cols, rows),
-            lines: vec![String::new(); usize::from(rows)],
-            cursor: None,
-            title: String::new(),
-            cluster: String::new(),
-            faulted: false,
-        };
-        emulator.refresh();
-
-        Ok(emulator)
+            cols,
+            rows,
+            mirror: RefCell::new(Mirror {
+                render: RenderState::new()?,
+                rows: RowIterator::new()?,
+                cells: CellIterator::new()?,
+                grid: Surface::new(cols, rows),
+                lines: vec![String::new(); usize::from(rows)],
+                cluster: String::new(),
+                #[cfg(test)]
+                refreshes: 0,
+            }),
+            stale: Flag::new(true),
+            faulted: Flag::new(false),
+        })
     }
 
     /// Feed program output to the terminal, returning the bytes it owes back.
@@ -152,16 +174,12 @@ impl Emulator {
     /// each answered against the screen as it was at that point.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         self.terminal.vt_write(bytes);
+        self.stale.set(true);
 
-        let replies = self
-            .terminal
+        self.terminal
             .effect_handler_mut::<Effects>()
             .map(|effects| std::mem::take(&mut effects.replies))
-            .unwrap_or_default();
-
-        self.refresh();
-
-        replies
+            .unwrap_or_default()
     }
 
     /// Change the grid to `cols` by `rows`.
@@ -175,22 +193,40 @@ impl Emulator {
             tracing::error!(%error, cols, rows, "terminal refused a resize");
         }
 
-        self.refresh();
+        // Asked rather than assumed, so that a refused resize is not reported
+        // as the size the pane now has.
+        if let (Ok(cols), Ok(rows)) = (self.terminal.cols(), self.terminal.rows()) {
+            self.cols = cols;
+            self.rows = rows;
+        }
+        self.stale.set(true);
     }
 
     /// The grid's `(cols, rows)`.
     pub const fn size(&self) -> (u16, u16) {
-        (self.grid.width, self.grid.height)
+        (self.cols, self.rows)
     }
 
     /// The cursor, or `None` while the program has it hidden.
-    pub const fn cursor(&self) -> Option<CursorPos> {
-        self.cursor
+    pub fn cursor(&self) -> Option<CursorPos> {
+        if !self.terminal.is_cursor_visible().ok()? {
+            return None;
+        }
+
+        Some(CursorPos {
+            col: self.terminal.cursor_x().ok()?,
+            row: self.terminal.cursor_y().ok()?,
+        })
     }
 
     /// The window title the program set, empty if it has not set one.
     pub fn title(&self) -> &str {
-        &self.title
+        // The bytes are the program's, so nothing promises they are text.
+        self.terminal
+            .title()
+            .ok()
+            .and_then(|title| std::str::from_utf8(title).ok())
+            .unwrap_or_default()
     }
 
     /// The kitty keyboard flags in effect, zero for the legacy encoding.
@@ -200,6 +236,47 @@ impl Emulator {
             .map_or(0, |flags| flags.bits())
     }
 
+    /// The visible screen, brought up to date if anything was written since
+    /// it was last read.
+    ///
+    /// Hold what this returns only for as long as the read takes. It is a
+    /// `RefCell` borrow, and the next refresh needs the cell to itself.
+    pub fn mirror(&self) -> Ref<'_, Mirror> {
+        if self.stale.get() {
+            match self.mirror.borrow_mut().refresh(&self.terminal) {
+                Ok(()) => {
+                    self.stale.set(false);
+                    self.faulted.set(false);
+                }
+                // The mirror keeps whatever it last read, and stays marked
+                // stale so the next read tries again. A pane that cannot be
+                // refreshed is drawn as it was, which is better than not at
+                // all.
+                Err(error) if !self.faulted.get() => {
+                    self.faulted.set(true);
+                    tracing::error!(%error, "could not read the terminal's screen");
+                }
+                Err(_) => {}
+            }
+        }
+
+        self.mirror.borrow()
+    }
+
+    /// How many rows of history the terminal is holding.
+    #[cfg(test)]
+    fn scrollback_rows(&self) -> usize {
+        self.terminal.scrollback_rows().unwrap_or(usize::MAX)
+    }
+
+    /// How many times the mirror has read the terminal, without causing one.
+    #[cfg(test)]
+    fn refreshes(&self) -> usize {
+        self.mirror.borrow().refreshes
+    }
+}
+
+impl Mirror {
     /// The visible grid.
     pub const fn grid(&self) -> &Surface {
         &self.grid
@@ -210,28 +287,14 @@ impl Emulator {
         &self.lines
     }
 
-    /// How many rows of history the terminal is holding.
-    #[cfg(test)]
-    fn scrollback_rows(&self) -> usize {
-        self.terminal.scrollback_rows().unwrap_or(usize::MAX)
-    }
-
-    /// Bring the mirror up to date with the terminal.
-    fn refresh(&mut self) {
-        match self.sync() {
-            Ok(()) => self.faulted = false,
-            // The mirror keeps whatever it last read. A pane that cannot be
-            // refreshed is drawn stale, which is better than not at all.
-            Err(error) if !self.faulted => {
-                self.faulted = true;
-                tracing::error!(%error, "could not read the terminal's screen");
-            }
-            Err(_) => {}
+    /// Read what has changed in `terminal` since the last call.
+    fn refresh(&mut self, terminal: &Terminal<'static>) -> Result<(), Error> {
+        #[cfg(test)]
+        {
+            self.refreshes += 1;
         }
-    }
 
-    fn sync(&mut self) -> Result<(), Error> {
-        let snapshot = self.render.update(&self.terminal)?;
+        let snapshot = self.render.update(terminal)?;
 
         let cols = snapshot.cols()?;
         let rows = snapshot.rows()?;
@@ -243,11 +306,12 @@ impl Emulator {
         }
 
         let width = usize::from(cols);
+        let dirty = snapshot.dirty()?;
         // A fresh mirror is blank, so every row has to be read whatever the
         // terminal thinks has changed since the last one.
-        let everything = resized || snapshot.dirty()? == Dirty::Full;
+        let everything = resized || dirty == Dirty::Full;
 
-        if everything || snapshot.dirty()? == Dirty::Partial {
+        if everything || dirty == Dirty::Partial {
             let mut iteration = self.rows.update(&snapshot)?;
             let mut y = 0_usize;
 
@@ -272,26 +336,8 @@ impl Emulator {
         }
 
         // Clears the frame's flag and every row's. Neither is cleared by
-        // reading, and a row left dirty is read again on every write.
-        snapshot.clean()?;
-
-        self.cursor = if self.terminal.is_cursor_visible()? {
-            Some(CursorPos {
-                col: self.terminal.cursor_x()?,
-                row: self.terminal.cursor_y()?,
-            })
-        } else {
-            None
-        };
-
-        // The bytes are the program's and need not be UTF-8. Compared before
-        // converting so an unchanged title costs no allocation.
-        let title = self.terminal.title()?;
-        if title != self.title.as_bytes() {
-            self.title = String::from_utf8_lossy(title).into_owned();
-        }
-
-        Ok(())
+        // reading, and a row left dirty is read again on every refresh.
+        snapshot.clean()
     }
 }
 
@@ -496,7 +542,15 @@ mod tests {
     }
 
     fn cell(emulator: &Emulator, col: u16, row: u16) -> Cell {
-        *emulator.grid().get(col, row).expect("cell is on the grid")
+        *emulator
+            .mirror()
+            .grid()
+            .get(col, row)
+            .expect("cell is on the grid")
+    }
+
+    fn line(emulator: &Emulator, row: usize) -> String {
+        emulator.mirror().lines()[row].clone()
     }
 
     /// The rule `agree_on_widths` exists to uphold, checked over a whole grid.
@@ -601,10 +655,10 @@ mod tests {
 
         emulator.feed(b"shell prompt");
         emulator.feed(b"\x1b[?1049h\x1b[Heditor");
-        assert_eq!(emulator.lines()[0], "editor");
+        assert_eq!(line(&emulator, 0), "editor");
 
         emulator.feed(b"\x1b[?1049l");
-        assert_eq!(emulator.lines()[0], "shell prompt");
+        assert_eq!(line(&emulator, 0), "shell prompt");
         assert_eq!(cell(&emulator, 0, 0).ch, 's');
     }
 
@@ -619,7 +673,7 @@ mod tests {
         }
 
         assert_eq!(emulator.scrollback_rows(), 0);
-        assert_eq!(emulator.lines()[22], "line 9999");
+        assert_eq!(line(&emulator, 22), "line 9999");
     }
 
     #[test]
@@ -652,8 +706,8 @@ mod tests {
         emulator.feed(format!("{}\u{754c}", "x".repeat(59)).as_bytes());
 
         assert_widths_agree(&emulator);
-        assert!(emulator.lines()[0].starts_with("ascii \u{754c}\u{754c} caf\u{65}\u{301} "));
-        assert!(emulator.lines()[0].ends_with(" end"));
+        assert!(line(&emulator, 0).starts_with("ascii \u{754c}\u{754c} caf\u{65}\u{301} "));
+        assert!(line(&emulator, 0).ends_with(" end"));
     }
 
     /// `capture-pane` returns what was printed, so a cluster keeps the marks
@@ -664,7 +718,7 @@ mod tests {
 
         emulator.feed("e\u{301}\u{754c}z  ".as_bytes());
 
-        assert_eq!(emulator.lines()[0], "e\u{301}\u{754c}z");
+        assert_eq!(line(&emulator, 0), "e\u{301}\u{754c}z");
         assert_eq!(cell(&emulator, 0, 0).ch, 'e');
         assert_eq!(cell(&emulator, 1, 0).ch, '\u{754c}');
         assert!(cell(&emulator, 2, 0).is_continuation());
@@ -681,11 +735,12 @@ mod tests {
 
         for chunk in NVIM_SESSION.chunks(137) {
             chunked.feed(chunk);
+            drop(chunked.mirror());
         }
         whole.feed(NVIM_SESSION);
 
-        assert_eq!(chunked.grid(), whole.grid());
-        assert_eq!(chunked.lines(), whole.lines());
+        assert_eq!(chunked.mirror().grid(), whole.mirror().grid());
+        assert_eq!(chunked.mirror().lines(), whole.mirror().lines());
         assert_eq!(chunked.cursor(), whole.cursor());
         assert_widths_agree(&whole);
     }
@@ -697,17 +752,17 @@ mod tests {
 
         emulator.resize(7, 3);
         assert_eq!(emulator.size(), (7, 3));
-        assert_eq!(emulator.grid().cells.len(), 21);
-        assert_eq!(emulator.lines().len(), 3);
+        assert_eq!(emulator.mirror().grid().cells.len(), 21);
+        assert_eq!(emulator.mirror().lines().len(), 3);
         assert_widths_agree(&emulator);
 
         emulator.resize(40, 10);
         assert_eq!(emulator.size(), (40, 10));
-        assert_eq!(emulator.grid().cells.len(), 400);
-        assert_eq!(emulator.lines().len(), 10);
+        assert_eq!(emulator.mirror().grid().cells.len(), 400);
+        assert_eq!(emulator.mirror().lines().len(), 10);
 
         emulator.feed(b"\r\nafter");
-        assert!(emulator.lines().iter().any(|line| line == "after"));
+        assert!(emulator.mirror().lines().iter().any(|line| line == "after"));
     }
 
     /// A terminal cannot have no columns, and the library says so rather than
@@ -720,7 +775,7 @@ mod tests {
         emulator.resize(0, 0);
 
         assert_eq!(emulator.size(), (20, 6));
-        assert_eq!(emulator.lines()[0], "still here");
+        assert_eq!(line(&emulator, 0), "still here");
     }
 
     /// A title is the program's bytes. One that is not text is not allowed to
@@ -735,6 +790,27 @@ mod tests {
 
         emulator.feed(b"\x1b]2;caf\xe9\x07");
         assert_eq!(emulator.title(), "editor");
+    }
+
+    /// A flooding program is written many times between two frames. The
+    /// mirror is read once for all of it, and not at all for a pane that is
+    /// never drawn.
+    #[test]
+    fn writes_between_two_reads_cost_one_refresh() {
+        let mut emulator = emulator(20, 4);
+        drop(emulator.mirror());
+        let before = emulator.refreshes();
+
+        emulator.feed(b"one\r\n");
+        emulator.feed(b"two\r\n");
+        emulator.resize(30, 6);
+        emulator.feed(b"three");
+        assert_eq!(emulator.refreshes(), before, "nothing has read it yet");
+
+        assert_eq!(line(&emulator, 2), "three");
+        assert_eq!(line(&emulator, 0), "one");
+        drop(emulator.mirror());
+        assert_eq!(emulator.refreshes(), before + 1);
     }
 
     proptest! {
@@ -754,12 +830,14 @@ mod tests {
                 let take = (*cuts.next().expect("cycle never ends")).min(rest.len());
                 let (chunk, tail) = rest.split_at(take);
                 chunked.feed(chunk);
+                drop(chunked.mirror());
                 rest = tail;
             }
             whole.feed(NVIM_SESSION);
 
-            prop_assert_eq!(chunked.grid(), whole.grid());
-            prop_assert_eq!(chunked.lines(), whole.lines());
+            let (read, written) = (chunked.mirror(), whole.mirror());
+            prop_assert_eq!(read.grid(), written.grid());
+            prop_assert_eq!(read.lines(), written.lines());
             prop_assert_eq!(chunked.cursor(), whole.cursor());
         }
     }
