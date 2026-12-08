@@ -97,8 +97,8 @@ fi
 
 case "$(uname -m)" in
     x86_64|amd64)  TARGET="x86_64-unknown-linux-musl" ;;
-    aarch64|arm64) TARGET="aarch64-unknown-linux-musl" ;;
-    *) die "no prebuilt binary for $(uname -m). Build from source:
+    *) die "no prebuilt binary for $(uname -m). Build from source, which needs
+Rust 1.96 or newer and Zig 0.17 on PATH:
     cargo install --git https://github.com/$OWNER_REPO --locked" ;;
 esac
 

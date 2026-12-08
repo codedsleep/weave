@@ -26,7 +26,6 @@ jobs:
       matrix:
         target:
           - x86_64-unknown-linux-musl
-          - aarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,12 +36,17 @@ jobs:
           rustup toolchain install stable --profile minimal --no-self-update
           rustup target add ${{ matrix.target }}
 
-      # Rust ships its own musl libc, so a pure-Rust tree cross-links with
-      # rust-lld and needs no C toolchain for either architecture.
+      # The terminal emulator is a C library that its Rust binding compiles
+      # from Ghostty's source with Zig, so Zig is the one toolchain needed
+      # besides Rust's own.
+      - name: Install Zig
+        run: .github/scripts/install-zig.sh
+
+      # Rust ships its own musl libc, and the emulator's static archive
+      # resolves against it like any other object, so the tree still links
+      # with rust-lld and no C toolchain.
       - name: Configure linker
-        run: |
-          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld" >> "$GITHUB_ENV"
+        run: echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld" >> "$GITHUB_ENV"
 
       - uses: Swatinem/rust-cache@v2
         with:
