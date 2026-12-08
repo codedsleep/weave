@@ -25,6 +25,30 @@
 //! is given up for it, and [`Emulator::mirror`] is the only place that
 //! borrows it mutably.
 //!
+//! # Reading a cell once
+//!
+//! A cell comes out of the library as an opaque value, and every question
+//! about it — its character, its width, which style it points at — is a call
+//! into the library. Asked of every cell of a pane, those calls are most of
+//! what a refresh costs, and a pane that scrolls by a line has every row
+//! marked changed while showing almost nothing it was not already showing.
+//!
+//! The answers depend on the cell's value and nothing else, so the mirror
+//! keeps each value beside what it was read as, and a cell that turns up
+//! again is not asked twice. There is no way to look a value up by its bits,
+//! which are the library's own business, so it is compared with the three
+//! places it is most likely to have been seen: where the same row was before
+//! the screen scrolled, where this cell was last time, and the cell to its
+//! left. A scroll, a redraw in place and a run of blanks each land on one of
+//! them. Anything else is read from the library as before.
+//!
+//! What a style id stands for is the one answer that does depend on more than
+//! the cell, and it is never kept: every run of styled cells looks its style
+//! up afresh. A row with no styled cell and no cluster in it is therefore
+//! decided by its values alone, and when such a row turns up whole — moved up
+//! by a scroll, or marked changed without having changed — it is copied from
+//! where it was, or left where it is, without a cell of it being looked at.
+//!
 //! # Effects
 //!
 //! libghostty calls back for anything a program asks of its terminal. Three
@@ -56,7 +80,7 @@ use libghostty_vt::effect::{
     TertiaryDeviceAttributes,
 };
 use libghostty_vt::render::{CellIterator, Dirty, RowIteration, RowIterator};
-use libghostty_vt::screen::{cell, CellContentTag, CellWide};
+use libghostty_vt::screen::{cell, Cell as RawCell, CellContentTag, CellWide};
 use libghostty_vt::style::{Id as StyleId, Style, StyleColor, Underline};
 use libghostty_vt::{Error, RenderState, Terminal};
 
@@ -148,15 +172,31 @@ pub struct Mirror {
     render: RenderState<'static>,
     rows: RowIterator<'static>,
     cells: CellIterator<'static>,
+    held: Held,
+    /// How many times the terminal has been read.
+    #[cfg(test)]
+    refreshes: usize,
+}
+
+/// The part of a [`Mirror`] that is weave's own: what it holds of the screen,
+/// apart from the handles it reads the library through.
+struct Held {
     /// One cell per column.
     grid: Surface,
     /// Each row as plain text, trailing blanks trimmed.
     lines: Vec<String>,
+    /// What each cell of `grid` was read from, and as. See the module
+    /// documentation.
+    seen: Seen,
+    /// Reused for holding one row's cells as the library gave them.
+    raws: Vec<RawCell>,
+    /// Reused for holding what one row's cells were read as.
+    reads: Vec<Reading>,
     /// Reused for reading one cell's grapheme cluster.
     cluster: String,
-    /// How many times the terminal has been read.
+    /// How many cells the library has been asked about.
     #[cfg(test)]
-    refreshes: usize,
+    cells_asked: usize,
 }
 
 impl Emulator {
@@ -188,9 +228,16 @@ impl Emulator {
                 render: RenderState::new()?,
                 rows: RowIterator::new()?,
                 cells: CellIterator::new()?,
-                grid: Surface::new(cols, rows),
-                lines: vec![String::new(); usize::from(rows)],
-                cluster: String::new(),
+                held: Held {
+                    grid: Surface::new(cols, rows),
+                    lines: vec![String::new(); usize::from(rows)],
+                    seen: Seen::new(cols, rows),
+                    raws: Vec::new(),
+                    reads: Vec::new(),
+                    cluster: String::new(),
+                    #[cfg(test)]
+                    cells_asked: 0,
+                },
                 #[cfg(test)]
                 refreshes: 0,
             }),
@@ -307,17 +354,24 @@ impl Emulator {
     fn refreshes(&self) -> usize {
         self.mirror.borrow().refreshes
     }
+
+    /// How many cells the library has been asked about, without causing a
+    /// refresh.
+    #[cfg(test)]
+    fn cells_asked(&self) -> usize {
+        self.mirror.borrow().held.cells_asked
+    }
 }
 
 impl Mirror {
     /// The visible grid.
     pub const fn grid(&self) -> &Surface {
-        &self.grid
+        &self.held.grid
     }
 
     /// The visible rows as text, top to bottom.
     pub fn lines(&self) -> &[String] {
-        &self.lines
+        &self.held.lines
     }
 
     /// Read what has changed in `terminal` since the last call.
@@ -331,11 +385,15 @@ impl Mirror {
 
         let cols = snapshot.cols()?;
         let rows = snapshot.rows()?;
-        let resized = cols != self.grid.width || rows != self.grid.height;
+        let held = &mut self.held;
+        let resized = cols != held.grid.width || rows != held.grid.height;
         if resized {
-            self.grid = Surface::new(cols, rows);
-            self.lines.clear();
-            self.lines.resize(usize::from(rows), String::new());
+            held.grid = Surface::new(cols, rows);
+            held.lines.clear();
+            held.lines.resize(usize::from(rows), String::new());
+            // Nothing read at the old size says anything about a cell at the
+            // new one.
+            held.seen = Seen::new(cols, rows);
         }
 
         let width = usize::from(cols);
@@ -344,24 +402,29 @@ impl Mirror {
         // terminal thinks has changed since the last one.
         let everything = resized || dirty == Dirty::Full;
 
-        if everything || dirty == Dirty::Partial {
+        if (everything || dirty == Dirty::Partial) && width > 0 {
             let mut iteration = self.rows.update(&snapshot)?;
             let mut y = 0_usize;
+            // How many rows up the screen has moved since it was last read,
+            // once a row has been found that says.
+            let mut scrolled: Option<usize> = None;
 
             while let Some(row) = iteration.next() {
-                if y >= self.lines.len() {
+                if y >= held.lines.len() {
                     break;
                 }
 
                 if everything || row.dirty()? {
-                    let start = y * width;
-                    read_row(
-                        row,
-                        &mut self.cells,
-                        &mut self.grid.cells[start..start + width],
-                        &mut self.lines[y],
-                        &mut self.cluster,
-                    )?;
+                    held.raws.clear();
+                    held.raws.extend(row.cells_raw()?.take(width));
+                    if scrolled.is_none() {
+                        scrolled = held.seen.rows_scrolled(y, &held.raws);
+                    }
+                    // The row this one was, if the screen scrolled and it is
+                    // still on it.
+                    let from = scrolled.filter(|by| *by > 0).map(|by| y + by);
+
+                    held.read(row, &mut self.cells, y, from)?;
                 }
 
                 y += 1;
@@ -374,25 +437,104 @@ impl Mirror {
     }
 }
 
-/// Copy one row of the terminal into the mirror: its cells into `out`, its
-/// text into `line`.
-fn read_row(
-    row: &RowIteration<'static, '_>,
-    cells: &mut CellIterator<'static>,
-    out: &mut [Cell],
-    line: &mut String,
-    cluster: &mut String,
-) -> Result<(), Error> {
-    let raws = row.cells_raw()?;
-    let mut cursor = cells.update(row)?;
+impl Held {
+    /// Bring row `y` up to date with `row`, whose cells are in `self.raws`.
+    ///
+    /// `from` is the row this one was before the screen scrolled, when it has
+    /// and that row was on it.
+    fn read(
+        &mut self,
+        row: &RowIteration<'static, '_>,
+        cells: &mut CellIterator<'static>,
+        y: usize,
+        from: Option<usize>,
+    ) -> Result<(), Error> {
+        let width = usize::from(self.grid.width);
+        let start = y * width;
 
-    line.clear();
+        // Marked changed, and exactly as it was.
+        if self.seen.is_plain_row(y, &self.raws) {
+            return Ok(());
+        }
 
-    // A run of cells in one style shares a style id, and looking a style up
-    // is a call into the library. Most rows are a handful of runs.
-    let mut last_style: Option<(StyleId, Styling)> = None;
+        // The row from further down, moved up whole.
+        if let Some(from) = from.filter(|from| self.seen.is_plain_row(*from, &self.raws)) {
+            let source = from * width;
+            self.grid.cells.copy_within(source..source + width, start);
+            let (above, below) = self.lines.split_at_mut(from);
+            above[y].clone_from(&below[0]);
+            self.seen.copy_row(from, y);
 
-    for (x, raw) in raws.enumerate().take(out.len()) {
+            return Ok(());
+        }
+
+        // Left unread until the row is whole again, so that one given up on
+        // half way is not taken for what was there before.
+        let known = Known {
+            was: from.and_then(|from| self.seen.row(from)),
+            here: self.seen.row(y),
+        };
+        let read = read_row(
+            row,
+            &self.raws,
+            cells,
+            &known,
+            &mut self.reads,
+            &mut self.grid.cells[start..start + width],
+            &mut self.lines[y],
+            &mut self.cluster,
+        );
+        match read {
+            Ok(asked) => {
+                #[cfg(test)]
+                {
+                    self.cells_asked += asked;
+                }
+                #[cfg(not(test))]
+                let _ = asked;
+                self.seen.keep(y, &self.raws, &self.reads);
+
+                Ok(())
+            }
+            Err(error) => {
+                self.seen.forget(y);
+
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Everything a cell says about itself.
+///
+/// All of it comes from the cell's own value, so two cells of the same value
+/// read the same. What a style id stands for does not, and is not here.
+#[derive(Clone, Copy)]
+struct Reading {
+    /// The second column of a wide character, which draws nothing of its own.
+    tail: bool,
+    /// The character to draw. A blank for a cell with no text.
+    ch: char,
+    /// Whether `ch` is only the first character of a longer cluster.
+    cluster: bool,
+    /// The background a cell erased under a colour carries in itself.
+    bg: Option<Color>,
+    /// The style to look up, for a cell that has one.
+    style: Option<StyleId>,
+}
+
+impl Reading {
+    /// A cell with nothing in it. What the rows nobody has read are made of.
+    const BLANK: Self = Self {
+        tail: false,
+        ch: ' ',
+        cluster: false,
+        bg: None,
+        style: None,
+    };
+
+    /// Ask the library about a cell.
+    fn of(raw: RawCell) -> Result<Self, Error> {
         let (wide, tag, has_text, has_styling, style_id) = raw.get_multi((
             cell::Wide,
             cell::ContentTag,
@@ -404,42 +546,21 @@ fn read_row(
         // The second column of a wide character. It takes the look of the
         // character it belongs to, so a run of wide text is one style.
         if wide == CellWide::SpacerTail {
-            out[x] = match x.checked_sub(1) {
-                Some(left) => Cell::continuation(out[left]),
-                None => Cell::default(),
-            };
-            continue;
+            return Ok(Self {
+                tail: true,
+                ..Self::BLANK
+            });
         }
-
-        let column = u16::try_from(x).map_err(|_| Error::InvalidValue)?;
-
-        let mut styling = if has_styling {
-            match last_style {
-                Some((id, styling)) if id == style_id => styling,
-                _ => {
-                    cursor.select(column)?;
-                    let styling = Styling::from(cursor.style()?);
-                    last_style = Some((style_id, styling));
-                    styling
-                }
-            }
-        } else {
-            Styling::default()
-        };
 
         // A cell erased while a background colour was set has no text and no
         // style: the colour is stored in the cell itself. Missed, a cleared
         // screen comes out in the default background instead of the one the
         // program asked for.
-        match tag {
-            CellContentTag::BgColorPalette => {
-                styling.bg = map_palette(raw.bg_color_palette()?);
-            }
-            CellContentTag::BgColorRgb => {
-                styling.bg = map_rgb(raw.bg_color_rgb()?);
-            }
-            CellContentTag::Codepoint | CellContentTag::CodepointGrapheme => {}
-        }
+        let bg = match tag {
+            CellContentTag::BgColorPalette => Some(map_palette(raw.bg_color_palette()?)),
+            CellContentTag::BgColorRgb => Some(map_rgb(raw.bg_color_rgb()?)),
+            CellContentTag::Codepoint | CellContentTag::CodepointGrapheme => None,
+        };
 
         // `SpacerHead` is the blank left at the end of a row when a wide
         // character did not fit and wrapped whole.
@@ -455,21 +576,247 @@ fn read_row(
             ' '
         };
 
-        out[x] = Cell::new(ch, styling.fg, styling.bg, styling.attrs);
+        Ok(Self {
+            tail: false,
+            ch,
+            cluster: tag == CellContentTag::CodepointGrapheme,
+            bg,
+            style: has_styling.then_some(style_id),
+        })
+    }
 
-        if tag == CellContentTag::CodepointGrapheme && ch != ' ' {
+    /// Whether the cell is drawn from its own value alone, with nothing to
+    /// look up for it.
+    const fn is_plain(self) -> bool {
+        self.style.is_none() && !self.cluster
+    }
+}
+
+/// How much is known about a row of the mirror.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowSeen {
+    /// Nothing: it has not been read, or reading it failed part way.
+    Unread,
+    /// Its cells, and that every one of them is drawn from its value alone.
+    Plain,
+    /// Its cells, some of which point at a style or a cluster.
+    Styled,
+}
+
+/// What each cell of the mirror's grid was read from, and as.
+struct Seen {
+    width: usize,
+    rows: Vec<RowSeen>,
+    /// One per cell, or empty until a row has been read: a cell's value can
+    /// only come from the library, so there is nothing to fill it with before.
+    raws: Vec<RawCell>,
+    /// One per cell.
+    reads: Vec<Reading>,
+}
+
+impl Seen {
+    fn new(cols: u16, rows: u16) -> Self {
+        let (width, height) = (usize::from(cols), usize::from(rows));
+
+        Self {
+            width,
+            rows: vec![RowSeen::Unread; height],
+            raws: Vec::new(),
+            reads: vec![Reading::BLANK; width * height],
+        }
+    }
+
+    fn span(&self, y: usize) -> std::ops::Range<usize> {
+        y * self.width..(y + 1) * self.width
+    }
+
+    /// The cells of row `y` and what they were read as, if it has been read.
+    fn row(&self, y: usize) -> Option<(&[RawCell], &[Reading])> {
+        if *self.rows.get(y)? == RowSeen::Unread {
+            return None;
+        }
+
+        Some((self.raws.get(self.span(y))?, self.reads.get(self.span(y))?))
+    }
+
+    /// Whether row `y` was last read from exactly these cells.
+    fn is_row(&self, y: usize, raws: &[RawCell]) -> bool {
+        self.row(y).is_some_and(|(seen, _)| seen == raws)
+    }
+
+    /// Whether row `y` was last read from exactly these cells, and is drawn
+    /// from them alone.
+    fn is_plain_row(&self, y: usize, raws: &[RawCell]) -> bool {
+        self.rows.get(y) == Some(&RowSeen::Plain) && self.is_row(y, raws)
+    }
+
+    /// Record what row `y` has just been read from, and as.
+    fn keep(&mut self, y: usize, raws: &[RawCell], reads: &[Reading]) {
+        // A row that came back some other length is not one a later row can
+        // be held up against, so it is not kept at all.
+        self.forget(y);
+        let (Some(first), true) = (raws.first(), y < self.rows.len()) else {
+            return;
+        };
+        if raws.len() != self.width || reads.len() != self.width {
+            return;
+        }
+        if self.raws.is_empty() {
+            self.raws.resize(self.reads.len(), *first);
+        }
+
+        let span = self.span(y);
+        self.raws[span.clone()].copy_from_slice(raws);
+        self.reads[span].copy_from_slice(reads);
+        self.rows[y] = if reads.iter().all(|read| read.is_plain()) {
+            RowSeen::Plain
+        } else {
+            RowSeen::Styled
+        };
+    }
+
+    /// Row `to` is now what row `from` was.
+    fn copy_row(&mut self, from: usize, to: usize) {
+        let span = self.span(from);
+        let start = self.span(to).start;
+
+        self.raws.copy_within(span.clone(), start);
+        self.reads.copy_within(span, start);
+        self.rows[to] = self.rows[from];
+    }
+
+    fn forget(&mut self, y: usize) {
+        if let Some(row) = self.rows.get_mut(y) {
+            *row = RowSeen::Unread;
+        }
+    }
+
+    /// How many rows the screen has scrolled up by since it was last read,
+    /// going by row `y` of it, which now holds `new`.
+    ///
+    /// `None` when this row cannot say. A row of one cell repeated — a blank
+    /// line above all — is the same as every other like it, wherever it came
+    /// from.
+    fn rows_scrolled(&self, y: usize, new: &[RawCell]) -> Option<usize> {
+        let first = new.first()?;
+        if new.iter().all(|raw| raw == first) {
+            return None;
+        }
+        if self.is_row(y, new) {
+            return Some(0);
+        }
+
+        // Found nowhere, the row is new, and nothing says the screen moved.
+        Some(
+            (y + 1..self.rows.len())
+                .find(|below| self.is_row(*below, new))
+                .map_or(0, |below| below - y),
+        )
+    }
+}
+
+/// Where the cells of a row being read may have been seen before.
+struct Known<'m> {
+    /// The row that scrolled up into this one, when the screen has scrolled
+    /// and that row was on it.
+    was: Option<(&'m [RawCell], &'m [Reading])>,
+    /// This row as it was last read.
+    here: Option<(&'m [RawCell], &'m [Reading])>,
+}
+
+impl Known<'_> {
+    /// What the cell at column `x` reads as, if a cell of its value was at
+    /// that column in either row.
+    fn recall(&self, x: usize, raw: RawCell) -> Option<Reading> {
+        [self.was, self.here]
+            .into_iter()
+            .flatten()
+            .find(|(raws, _)| raws.get(x) == Some(&raw))
+            .and_then(|(_, reads)| reads.get(x).copied())
+    }
+}
+
+/// Copy one row of the terminal into the mirror: its cells into `out`, its
+/// text into `line`, and what each cell was read as into `reads`. Returns how
+/// many cells the library had to be asked about.
+#[allow(clippy::too_many_arguments)]
+fn read_row(
+    row: &RowIteration<'static, '_>,
+    raws: &[RawCell],
+    cells: &mut CellIterator<'static>,
+    known: &Known<'_>,
+    reads: &mut Vec<Reading>,
+    out: &mut [Cell],
+    line: &mut String,
+    cluster: &mut String,
+) -> Result<usize, Error> {
+    let mut cursor = cells.update(row)?;
+    let mut asked = 0;
+
+    line.clear();
+    reads.clear();
+
+    // A run of cells in one style shares a style id, and looking a style up
+    // is a call into the library. Most rows are a handful of runs.
+    let mut last_style: Option<(StyleId, Styling)> = None;
+    // The cell to the left, which in a run of blanks is this one again.
+    let mut left: Option<(RawCell, Reading)> = None;
+
+    for (x, raw) in raws.iter().copied().enumerate().take(out.len()) {
+        let recalled = match left {
+            Some((same, read)) if same == raw => Some(read),
+            _ => known.recall(x, raw),
+        };
+        let read = if let Some(read) = recalled {
+            read
+        } else {
+            asked += 1;
+            Reading::of(raw)?
+        };
+        left = Some((raw, read));
+        reads.push(read);
+
+        if read.tail {
+            out[x] = match x.checked_sub(1) {
+                Some(left) => Cell::continuation(out[left]),
+                None => Cell::default(),
+            };
+            continue;
+        }
+
+        let column = u16::try_from(x).map_err(|_| Error::InvalidValue)?;
+
+        let mut styling = match read.style {
+            Some(style_id) => match last_style {
+                Some((id, styling)) if id == style_id => styling,
+                _ => {
+                    cursor.select(column)?;
+                    let styling = Styling::from(cursor.style()?);
+                    last_style = Some((style_id, styling));
+                    styling
+                }
+            },
+            None => Styling::default(),
+        };
+        if let Some(bg) = read.bg {
+            styling.bg = bg;
+        }
+
+        out[x] = Cell::new(read.ch, styling.fg, styling.bg, styling.attrs);
+
+        if read.cluster && read.ch != ' ' {
             cursor.select(column)?;
             cursor.graphemes_utf8(cluster)?;
             line.push_str(cluster);
         } else {
-            line.push(ch);
+            line.push(read.ch);
         }
     }
 
     line.truncate(line.trim_end().len());
     agree_on_widths(out);
 
-    Ok(())
+    Ok(asked)
 }
 
 /// Make a row obey the rule the renderer draws by: a cell is followed by a
@@ -853,6 +1200,178 @@ mod tests {
         assert_eq!(emulator.refreshes(), before + 1);
     }
 
+    /// Assert that an emulator read all along shows what one read once does.
+    fn assert_same_screen(read: &Emulator, whole: &Emulator) {
+        assert_eq!(read.mirror().grid(), whole.mirror().grid());
+        assert_eq!(read.mirror().lines(), whole.mirror().lines());
+        assert_eq!(read.cursor(), whole.cursor());
+    }
+
+    /// Scrolling by a line marks every row changed, and every row but the new
+    /// one is a row the mirror already holds. Asking the library about each
+    /// of their cells again was most of what a keystroke at the bottom of a
+    /// full pane cost.
+    #[test]
+    fn a_scroll_asks_only_about_the_line_that_is_new() {
+        let mut read = emulator(80, 24);
+        let mut whole = emulator(80, 24);
+        let line = |n: usize| format!("\r\nline {n} of some output, {}", n * 7919);
+
+        for n in 0..40 {
+            read.feed(line(n).as_bytes());
+            whole.feed(line(n).as_bytes());
+        }
+        drop(read.mirror());
+        let before = read.cells_asked();
+
+        for n in 40..50 {
+            read.feed(line(n).as_bytes());
+            whole.feed(line(n).as_bytes());
+            drop(read.mirror());
+        }
+
+        let asked = read.cells_asked() - before;
+        assert!(
+            asked <= 10 * line(49).len(),
+            "ten scrolls of a {}-cell screen asked about {asked} cells",
+            80 * 24
+        );
+        assert_same_screen(&read, &whole);
+    }
+
+    /// The same, for rows that cannot be taken whole: a styled cell is read
+    /// once, and its style looked up every time.
+    #[test]
+    fn a_scroll_of_styled_rows_asks_only_about_the_line_that_is_new() {
+        let mut read = emulator(80, 24);
+        let mut whole = emulator(80, 24);
+        let line = |n: usize| {
+            format!(
+                "\r\n\x1b[1;3{}mline {n}\x1b[0m plain \x1b[48;5;{}m{}\x1b[0m \u{754c}e\u{301}",
+                n % 8,
+                n % 200,
+                n * 7919
+            )
+        };
+
+        for n in 0..40 {
+            read.feed(line(n).as_bytes());
+            whole.feed(line(n).as_bytes());
+        }
+        drop(read.mirror());
+        let before = read.cells_asked();
+
+        for n in 40..50 {
+            read.feed(line(n).as_bytes());
+            whole.feed(line(n).as_bytes());
+            drop(read.mirror());
+        }
+
+        let asked = read.cells_asked() - before;
+        assert!(asked <= 10 * 40, "ten scrolls asked about {asked} cells");
+        assert_same_screen(&read, &whole);
+        assert_widths_agree(&read);
+    }
+
+    /// A screen redrawn as it was — what a full-screen program does on every
+    /// repaint — is marked changed from top to bottom and has nothing new on
+    /// it.
+    #[test]
+    fn a_redraw_of_what_was_there_asks_nothing() {
+        let mut emulator = emulator(40, 6);
+        let draw = "\x1b[H\x1b[2Jone\r\ntwo \x1b[7mthree\x1b[0m\r\n\r\nfour";
+
+        emulator.feed(draw.as_bytes());
+        let first = emulator.mirror().grid().clone();
+        let before = emulator.cells_asked();
+
+        emulator.feed(draw.as_bytes());
+
+        assert_eq!(*emulator.mirror().grid(), first);
+        assert_eq!(emulator.cells_asked(), before);
+    }
+
+    /// What a cell was read as is kept. What its style id stands for is not:
+    /// the library hands an id on to a new style once the old one is unused,
+    /// and text redrawn in another colour is then cell for cell what it was.
+    #[test]
+    fn the_same_text_in_a_new_style_is_drawn_in_the_new_style() {
+        let mut emulator = emulator(20, 4);
+
+        emulator.feed(b"\x1b[31mhello\x1b[0m\r\n\x1b[31mhello\x1b[0m");
+        assert_eq!(cell(&emulator, 0, 0).fg, Color::AnsiValue(1));
+
+        // In place.
+        emulator.feed(b"\x1b[2J\x1b[H\x1b[34mhello\x1b[0m\r\n\x1b[34mhello\x1b[0m");
+        assert_eq!(cell(&emulator, 0, 0).fg, Color::AnsiValue(4));
+        assert_eq!(cell(&emulator, 4, 1).fg, Color::AnsiValue(4));
+
+        // And where a scroll would have left the old row.
+        emulator.feed(b"\x1b[2J\x1b[H\r\n\x1b[32mhello\x1b[0m");
+        drop(emulator.mirror());
+        emulator.feed(b"\x1b[4;1H\r\n");
+        assert_eq!(cell(&emulator, 0, 0).fg, Color::AnsiValue(2));
+        assert_eq!(line(&emulator, 0), "hello");
+    }
+
+    /// Rows that repeat are where a scroll is hardest to tell from standing
+    /// still, and a wrong guess has to cost time and nothing else.
+    #[test]
+    fn repeated_rows_scroll_to_the_right_screen() {
+        let mut read = emulator(30, 6);
+        let mut whole = emulator(30, 6);
+        let lines = ["same", "same", "same", "other", "same", "same", "last", "same", ""];
+
+        for text in lines.iter().cycle().take(40) {
+            let bytes = format!("{text}\r\n");
+            read.feed(bytes.as_bytes());
+            whole.feed(bytes.as_bytes());
+            drop(read.mirror());
+        }
+
+        assert_same_screen(&read, &whole);
+    }
+
+    /// The screen moving the other way is not a case the mirror hurries, and
+    /// it must not mistake it for one it does.
+    #[test]
+    fn a_reverse_scroll_reads_the_right_screen() {
+        let mut read = emulator(30, 6);
+        let mut whole = emulator(30, 6);
+
+        let mut step = |bytes: &[u8]| {
+            read.feed(bytes);
+            whole.feed(bytes);
+            drop(read.mirror());
+        };
+        step(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix");
+        for n in 0..4 {
+            step(format!("\x1b[H\x1bMinserted {n}").as_bytes());
+        }
+
+        assert_same_screen(&read, &whole);
+        assert_eq!(line(&read, 0), "inserted 3");
+        assert_eq!(line(&read, 5), "two");
+    }
+
+    /// A cell at a column of the old grid is no guide to the cell at that
+    /// column of the new one, whose rows are a different length.
+    #[test]
+    fn a_resize_forgets_what_was_read_at_the_old_size() {
+        let mut read = emulator(20, 4);
+        read.feed(b"abcdefghij\r\nklmnopqrst\r\nuvwxyz");
+        drop(read.mirror());
+
+        read.resize(10, 4);
+        read.feed(b"\r\nmore");
+        let mut whole = emulator(20, 4);
+        whole.feed(b"abcdefghij\r\nklmnopqrst\r\nuvwxyz");
+        whole.resize(10, 4);
+        whole.feed(b"\r\nmore");
+
+        assert_same_screen(&read, &whole);
+    }
+
     proptest! {
         /// The same guarantee as the fixed chunking above, for wherever the
         /// reads happen to fall — including through the middle of an escape
@@ -879,6 +1398,53 @@ mod tests {
             prop_assert_eq!(read.grid(), written.grid());
             prop_assert_eq!(read.lines(), written.lines());
             prop_assert_eq!(chunked.cursor(), whole.cursor());
+        }
+
+        /// A mirror read after every step remembers what it read, and one
+        /// read once at the end remembers nothing. They have to agree,
+        /// whatever was scrolled, redrawn, restyled or erased in between —
+        /// drawn here from few enough lines and colours that rows repeat and
+        /// style ids come round again.
+        #[test]
+        fn what_is_remembered_never_changes_what_is_read(
+            steps in proptest::collection::vec((0_usize..12, 0_usize..6, 0_u8..4, 1_usize..4), 1..120),
+        ) {
+            const TEXT: [&str; 6] = [
+                "",
+                "plain text",
+                "plain text",
+                "wide \u{754c}\u{754c} and e\u{301}",
+                "a longer line that runs past the edge of a narrow screen and wraps",
+                "\u{1f600} emoji",
+            ];
+            let mut read = emulator(24, 6);
+            let mut whole = emulator(24, 6);
+
+            for (op, text, colour, count) in steps {
+                let text = TEXT[text];
+                let bytes = match op {
+                    // Mostly output that scrolls, a line or a few at a time.
+                    0..=4 => format!("{text}\r\n").repeat(count),
+                    5 => format!("\x1b[3{colour}m{text}\x1b[0m\r\n"),
+                    6 => format!("\x1b[4{colour}m\x1b[K{text}\x1b[0m\r\n"),
+                    // The screen redrawn from the top, in a colour.
+                    7 => format!("\x1b[H\x1b[2J\x1b[3{colour}m{text}\r\n{text}\x1b[0m"),
+                    // A reverse scroll, an inserted and a deleted line.
+                    8 => format!("\x1b[H\x1bM{text}"),
+                    9 => format!("\x1b[{count};1H\x1b[L{text}"),
+                    10 => format!("\x1b[{count};1H\x1b[M"),
+                    // A scroll inside a region, which moves some rows only.
+                    _ => format!("\x1b[2;4r\x1b[4;1H\r\n{text}\x1b[r\x1b[6;1H"),
+                };
+                read.feed(bytes.as_bytes());
+                whole.feed(bytes.as_bytes());
+                drop(read.mirror());
+            }
+
+            let (read_screen, written) = (read.mirror(), whole.mirror());
+            prop_assert_eq!(read_screen.grid(), written.grid());
+            prop_assert_eq!(read_screen.lines(), written.lines());
+            prop_assert_eq!(read.cursor(), whole.cursor());
         }
     }
 }
