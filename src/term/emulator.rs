@@ -27,12 +27,24 @@
 //!
 //! # Effects
 //!
-//! libghostty calls back for anything a program asks of its terminal. Two are
-//! registered: writing a reply to the PTY, and saying what kind of terminal
-//! this is. Every other request — the bell, the clipboard, window size, the
-//! colour scheme — is left without a handler, which libghostty treats as the
-//! request being ignored. Silence is how a terminal says "unsupported", and
-//! weave forwards none of those to the terminal it is drawn in.
+//! libghostty calls back for anything a program asks of its terminal. Three
+//! are registered: writing a reply to the PTY, saying what kind of terminal
+//! this is, and saying what it is called. Every other request — the bell, the
+//! clipboard, window size, the colour scheme — is left without a handler,
+//! which libghostty treats as the request being ignored. Silence is how a
+//! terminal says "unsupported", and weave forwards none of those to the
+//! terminal it is drawn in.
+//!
+//! The name is there because that one question cannot be left unanswered:
+//! without a handler libghostty answers it as `libghostty`, and a program
+//! that goes looking for Ghostty by name would find it and expect Ghostty.
+//!
+//! Some queries libghostty answers from its own state with no handler at all
+//! — cursor position, mode reports, the current SGR, its terminfo
+//! capabilities, palette entries. Those replies are forwarded as they come.
+//! Which queries answer, and that none of the ones able to put a program's
+//! own text back on its input do, is pinned by the tests in
+//! [`crate::term::pane`].
 
 use std::cell::{Cell as Flag, Ref, RefCell};
 
@@ -40,7 +52,8 @@ use crossterm::style::Color;
 use libghostty_vt::color::{PaletteIndex, Rgb};
 use libghostty_vt::effect::{
     ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType, OnDeviceAttributes,
-    OnPtyWrite, PrimaryDeviceAttributes, SecondaryDeviceAttributes, TertiaryDeviceAttributes,
+    OnPtyWrite, OnXtversion, PrimaryDeviceAttributes, SecondaryDeviceAttributes,
+    TertiaryDeviceAttributes,
 };
 use libghostty_vt::render::{CellIterator, Dirty, RowIteration, RowIterator};
 use libghostty_vt::screen::{cell, CellContentTag, CellWide};
@@ -87,6 +100,9 @@ const IDENTITY: DeviceAttributes = DeviceAttributes {
     tertiary: TertiaryDeviceAttributes { unit_id: 0 },
 };
 
+/// What weave calls itself when a program asks its terminal's name.
+const NAME: &str = concat!("weave ", env!("CARGO_PKG_VERSION"));
+
 /// The state libghostty's callbacks write into.
 ///
 /// It lives inside the terminal, which hands it back between writes.
@@ -105,6 +121,12 @@ impl OnPtyWrite for Effects {
 impl OnDeviceAttributes for Effects {
     fn on_device_attributes(&mut self, _terminal: &Terminal<'_>) -> Option<DeviceAttributes> {
         Some(IDENTITY)
+    }
+}
+
+impl OnXtversion for Effects {
+    fn on_xtversion<'t>(&mut self, _terminal: &'t Terminal<'_>) -> Option<&'t [u8]> {
+        Some(NAME.as_bytes())
     }
 }
 
@@ -155,7 +177,8 @@ impl Emulator {
         terminal
             .register_effects(Effects::default())?
             .with_on_pty_write()?
-            .with_on_device_attributes()?;
+            .with_on_device_attributes()?
+            .with_on_xtversion()?;
 
         Ok(Self {
             terminal,

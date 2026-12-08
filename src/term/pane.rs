@@ -523,6 +523,139 @@ mod tests {
         );
     }
 
+    /// The exact burst fish sends after its greeting: feature probes, fenced
+    /// by the DA1 it blocks on until every terminal's answer has had time to
+    /// arrive.
+    ///
+    /// This pins the whole reply, because what a pane claims is as much a
+    /// part of its behaviour as what it draws. The keyboard probe and the DA1
+    /// are answered as they always were. Two more are answered now: the
+    /// terminal's name, which is weave's own, and the one terminfo capability
+    /// fish asks about (`indn`, scroll forward by a count), which the emulator
+    /// does implement. The background colour query between them is not, since
+    /// a pane has no colour of its own to report. Anything further appearing
+    /// here is the emulator claiming something new on weave's behalf, and
+    /// needs the same question asked of it: is it true?
+    #[test]
+    fn a_shell_probe_burst_gets_the_answers_weave_can_stand_behind() {
+        let mut pane = Pane::new(PaneId(1), 80, 24);
+        let burst =
+            b"\x1b[?u\x1b[>0q\x1b]11;?\x1b\\\x1b[?1049h\x1bP+q696e646e\x1b\\\x1b[?1049l\x1b[0c";
+
+        let expected = [
+            // Kitty keyboard flags in effect: none.
+            "\x1b[?0u",
+            // XTVERSION.
+            concat!("\x1bP>|weave ", env!("CARGO_PKG_VERSION"), "\x1b\\"),
+            // XTGETTCAP `indn` = `\E[%p1%dS`.
+            "\x1bP1+r696E646E=5C455B257031256453\x1b\\",
+            // DA1.
+            "\x1b[?1;2c",
+        ]
+        .concat();
+
+        assert_eq!(
+            String::from_utf8_lossy(&pane.process(burst)),
+            expected.as_str()
+        );
+    }
+
+    /// A reply is written to the program's input. A query whose answer
+    /// contains text the program chose is therefore a way to type into
+    /// whatever reads that input next — a shell, once the program exits. The
+    /// title report is the classic one: set the title to a command, ask for
+    /// it back. Each of these must go unanswered.
+    #[test]
+    fn nothing_a_program_writes_can_be_read_back_as_input() {
+        let queries: [(&str, &[u8]); 9] = [
+            ("title report", b"\x1b]2;rm -rf ~\x07\x1b[21t"),
+            ("icon title report", b"\x1b]1;rm -rf ~\x07\x1b[20t"),
+            ("clipboard read", b"\x1b]52;c;?\x07"),
+            ("answerback", b"\x05"),
+            ("screen checksum", b"evil\x1b[1;1;1;1;1;4*y"),
+            ("foreground colour", b"\x1b]10;?\x07"),
+            ("background colour", b"\x1b]11;?\x1b\\"),
+            ("cursor colour", b"\x1b]12;?\x07"),
+            ("working directory", b"\x1b]7;file:///tmp/evil\x07\x1b]7;?\x07"),
+        ];
+
+        for (name, query) in queries {
+            let mut pane = Pane::new(PaneId(1), 80, 24);
+
+            assert_eq!(
+                String::from_utf8_lossy(&pane.process(query)),
+                "",
+                "{name} was answered"
+            );
+        }
+    }
+
+    /// Requests for things a pane does not have: a size in pixels, a colour
+    /// scheme, somewhere to put an image. Silence is the answer.
+    #[test]
+    fn what_a_pane_cannot_do_it_does_not_answer_for() {
+        let queries: [(&str, &[u8]); 5] = [
+            ("window size in pixels", b"\x1b[14t"),
+            ("window size in cells", b"\x1b[18t"),
+            ("cell size in pixels", b"\x1b[16t"),
+            ("colour scheme", b"\x1b[?996n"),
+            (
+                "kitty graphics support",
+                b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\",
+            ),
+        ];
+
+        for (name, query) in queries {
+            let mut pane = Pane::new(PaneId(1), 80, 24);
+
+            assert_eq!(
+                String::from_utf8_lossy(&pane.process(query)),
+                "",
+                "{name} was answered"
+            );
+        }
+    }
+
+    /// The queries the emulator answers out of its own state, with no say
+    /// from weave. They are pinned so that a change of emulator version that
+    /// changes what a pane tells its program shows up here rather than in a
+    /// program behaving differently. Every one is built from digits and fixed
+    /// text; none carries a string the program supplied.
+    #[test]
+    fn the_emulator_answers_these_from_its_own_state() {
+        let queries: [(&str, &[u8], &str); 7] = [
+            ("DA3", b"\x1b[=c", "\x1bP!|00000000\x1b\\"),
+            ("DECID", b"\x1bZ", "\x1b[?1;2c"),
+            ("extended cursor position", b"ab\x1b[?6n", "\x1b[?1;3;1R"),
+            ("mode report", b"\x1b[?25$p", "\x1b[?25;1$y"),
+            ("current SGR", b"\x1b[1;31m\x1bP$qm\x1b\\", "\x1bP1$r0;1;31m\x1b\\"),
+            ("cursor style", b"\x1bP$q q\x1b\\", "\x1bP1$r2 q\x1b\\"),
+            (
+                "kitty clipboard read",
+                b"\x1b]5522;type=read;Lg==\x1b\\",
+                "\x1b]5522;type=read:status=EPERM\x1b\\",
+            ),
+        ];
+
+        for (name, query, reply) in queries {
+            let mut pane = Pane::new(PaneId(1), 80, 24);
+
+            assert_eq!(String::from_utf8_lossy(&pane.process(query)), reply, "{name}");
+        }
+
+        // A palette entry is answered from the emulator's default palette,
+        // which is not the palette of the terminal weave is drawn in. The
+        // colour is left unpinned for that reason; the shape is what a
+        // program parses.
+        let mut pane = Pane::new(PaneId(1), 80, 24);
+        let palette = pane.process(b"\x1b]4;1;?\x07");
+        let palette = String::from_utf8_lossy(&palette);
+        assert!(
+            palette.starts_with("\x1b]4;1;rgb:") && palette.ends_with('\x07'),
+            "{palette:?}"
+        );
+    }
+
     /// What a pane is sent between two frames: output, or a new size.
     #[derive(Debug, Clone)]
     enum Step {
