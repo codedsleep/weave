@@ -1704,6 +1704,7 @@ dependencies = [
  "futures",
  "insta",
  "libghostty-vt",
+ "nix",
  "portable-pty",
  "proptest",
  "serde",

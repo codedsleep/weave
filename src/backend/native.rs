@@ -1,7 +1,8 @@
 //! portable-pty backed `NativeBackend`.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -11,7 +12,10 @@ use std::thread;
 
 use anyhow::{Context, Error};
 use bytes::Bytes;
+use nix::fcntl::{fcntl, FcntlArg, OFlag};
+use nix::poll::{poll, PollFd, PollFlags};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
+use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 
 use super::{BackendEvent, PaneBackend, PaneCommand, PaneId};
@@ -21,10 +25,63 @@ type EventSender = mpsc::Sender<BackendEvent>;
 
 struct NativePane {
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    /// The PTY as the event loop reads and writes it.
+    pty: Arc<AsyncFd<PtyFd>>,
+    /// Never written through, and kept for what dropping it does: portable-pty
+    /// sends the pane's program an end-of-file on the way out.
+    _writer: Box<dyn Write + Send>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     /// The child's pid, kept so its working directory can be read back.
     pid: Option<u32>,
+}
+
+/// A PTY master the event loop can wait on.
+///
+/// A thread parked in `read` would do, and did: but then every byte a pane
+/// prints wakes that thread so that it can wake the loop, and a thread that
+/// last ran a keystroke ago is slow to wake. Waited on by the loop itself, a
+/// pane's echo is one wake-up from the screen instead of two.
+///
+/// This is a descriptor of its own, duplicated from portable-pty's, so that
+/// it is closed when the last task using it is done and not before. The two
+/// still share one open file, so making this one non-blocking makes that one
+/// non-blocking too, which is why nothing is read or written through
+/// portable-pty any more.
+struct PtyFd(RawFd);
+
+impl PtyFd {
+    fn open(master: &dyn MasterPty) -> Result<Self, Error> {
+        let master = master
+            .as_raw_fd()
+            .context("the PTY has no file descriptor to wait on")?;
+        // Close-on-exec, or every pane spawned after this one inherits it.
+        let pty = Self(fcntl(master, FcntlArg::F_DUPFD_CLOEXEC(0))?);
+
+        let flags = OFlag::from_bits_truncate(fcntl(pty.0, FcntlArg::F_GETFL)?);
+        fcntl(pty.0, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+
+        Ok(pty)
+    }
+
+    fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        nix::unistd::read(self.0, buf).map_err(io::Error::from)
+    }
+
+    fn write(&self, data: &[u8]) -> io::Result<usize> {
+        nix::unistd::write(self.0, data).map_err(io::Error::from)
+    }
+}
+
+impl AsRawFd for PtyFd {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0
+    }
+}
+
+impl Drop for PtyFd {
+    fn drop(&mut self) {
+        let _ = nix::unistd::close(self.0);
+    }
 }
 
 pub struct NativeBackend {
@@ -102,33 +159,117 @@ impl NativeBackend {
         let _ = event_tx.send(BackendEvent::SpawnFailed(id, message)).await;
     }
 
+    /// Forward everything a pane prints, until it stops.
+    ///
+    /// A task on the event loop's own thread, not a thread of its own; see
+    /// [`PtyFd`]. That is the short way round for a pane that says a little
+    /// now and then. For one that will not stop it is the long way: every
+    /// read is then time the loop is not spending on what was read. So a pane
+    /// found to be pouring output is read from a thread until it pauses.
     fn spawn_reader(
         id: PaneId,
-        mut reader: Box<dyn Read + Send>,
+        pty: Arc<AsyncFd<PtyFd>>,
         output_tx: OutputSender,
         event_tx: EventSender,
         dead: Arc<AtomicBool>,
     ) {
-        thread::spawn(move || {
-            let mut buf = vec![0; 8192];
+        tokio::spawn(async move {
+            let mut buf = vec![0; READ_BYTES];
+            // How many reads in a row have found output already waiting.
+            let mut streak = 0;
 
             loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => {
-                        emit_pane_died(id, &event_tx, &dead);
-                        break;
+                if streak >= FLOOD_STREAK {
+                    streak = 0;
+                    let (pty, output_tx) = (Arc::clone(&pty), output_tx.clone());
+                    let flood =
+                        tokio::task::spawn_blocking(move || read_a_flood(id, &pty, &output_tx));
+                    match flood.await {
+                        Ok(Flood::Paused) => continue,
+                        Ok(Flood::Unwanted) => return,
+                        Ok(Flood::Ended) | Err(_) => break,
                     }
-                    Ok(count) => {
-                        if output_tx
-                            .blocking_send((id, Bytes::copy_from_slice(&buf[..count])))
-                            .is_err()
-                        {
-                            break;
+                }
+
+                let Ok(mut ready) = pty.readable().await else {
+                    break;
+                };
+
+                match ready.try_io(|pty| pty.get_ref().read(&mut buf)) {
+                    // Everything there was has been read.
+                    Err(_would_block) => streak = 0,
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
+                    // The program is gone: a PTY whose other end has closed
+                    // reads as an error, not as an end of file.
+                    Ok(Ok(0) | Err(_)) => break,
+                    Ok(Ok(count)) => {
+                        streak += 1;
+                        let output = (id, Bytes::copy_from_slice(&buf[..count]));
+                        if output_tx.send(output).await.is_err() {
+                            return;
                         }
                     }
                 }
             }
+
+            if !dead.swap(true, Ordering::SeqCst) {
+                let _ = event_tx.send(BackendEvent::PaneDied(id)).await;
+            }
         });
+    }
+}
+
+/// How much of a pane's output is read at a time.
+const READ_BYTES: usize = 8192;
+
+/// How many reads in a row have to find output waiting before a pane counts
+/// as flooding. A keystroke's echo is one read, and a screenful a handful.
+const FLOOD_STREAK: usize = 16;
+
+/// How long a flooding pane may say nothing before it is taken to have
+/// stopped, in milliseconds. Long enough that a program drawing in bursts
+/// stays on the thread between them, and short enough that the thread is out
+/// of the way again before anyone types.
+const FLOOD_PAUSE_MS: i32 = 20;
+
+/// How a spell of reading a flooding pane from a thread ended.
+enum Flood {
+    /// The pane went quiet, and the event loop reads it again.
+    Paused,
+    /// The pane's program is gone.
+    Ended,
+    /// Nobody is taking the output any more.
+    Unwanted,
+}
+
+/// Read a pane that is pouring output, on this thread, until it pauses.
+///
+/// Only ever run while the task that normally reads the pane waits for this
+/// to return, so there is one reader at a time and the output stays in order.
+fn read_a_flood(id: PaneId, pty: &AsyncFd<PtyFd>, output_tx: &OutputSender) -> Flood {
+    let mut buf = vec![0; READ_BYTES];
+
+    loop {
+        match pty.get_ref().read(&mut buf) {
+            Ok(0) => return Flood::Ended,
+            Ok(count) => {
+                let output = (id, Bytes::copy_from_slice(&buf[..count]));
+                if output_tx.blocking_send(output).is_err() {
+                    return Flood::Unwanted;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let mut waiting = [PollFd::new(pty.as_raw_fd(), PollFlags::POLLIN)];
+                match poll(&mut waiting, FLOOD_PAUSE_MS) {
+                    Ok(0) => return Flood::Paused,
+                    // More output, or a hang-up the next read will report.
+                    Ok(_) | Err(nix::errno::Errno::EINTR) => {}
+                    Err(_) => return Flood::Ended,
+                }
+            }
+            Err(_) => return Flood::Ended,
+        }
     }
 }
 
@@ -154,8 +295,12 @@ impl PaneBackend for NativeBackend {
         };
         drop(pair.slave);
 
-        let reader = match pair.master.try_clone_reader() {
-            Ok(reader) => reader,
+        // Before the writer below, which is what puts portable-pty's own
+        // descriptor to use.
+        let pty = match PtyFd::open(pair.master.as_ref())
+            .and_then(|pty| AsyncFd::new(pty).context("the PTY cannot be waited on"))
+        {
+            Ok(pty) => Arc::new(pty),
             Err(error) => {
                 Self::send_spawn_failed(self.event_tx.clone(), id, error.to_string()).await;
                 return Err(error);
@@ -176,7 +321,7 @@ impl PaneBackend for NativeBackend {
         let dead = Arc::new(AtomicBool::new(false));
         Self::spawn_reader(
             id,
-            reader,
+            Arc::clone(&pty),
             self.output_tx.clone(),
             self.event_tx.clone(),
             Arc::clone(&dead),
@@ -190,7 +335,8 @@ impl PaneBackend for NativeBackend {
             id,
             NativePane {
                 master: pair.master,
-                writer,
+                pty,
+                _writer: writer,
                 killer,
                 pid,
             },
@@ -200,12 +346,35 @@ impl PaneBackend for NativeBackend {
     }
 
     async fn write(&mut self, id: PaneId, data: &[u8]) -> Result<(), Error> {
-        let pane = self
+        let pty = self
             .panes
-            .get_mut(&id)
+            .get(&id)
+            .map(|pane| Arc::clone(&pane.pty))
             .with_context(|| format!("unknown pane id {id:?}"))?;
-        pane.writer.write_all(data)?;
-        pane.writer.flush()?;
+
+        let mut rest = data;
+        while !rest.is_empty() {
+            // Written straight away, without asking whether there is room:
+            // there nearly always is, and asking first would put a turn of
+            // the event loop between a key and the program it is for.
+            match pty.get_ref().write(rest) {
+                Ok(written) => rest = &rest[written..],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                // The program is not reading and its input queue is full.
+                // Waiting here holds up the loop exactly as a blocking write
+                // did, and for as long, but leaves the tasks reading the
+                // panes' output running, which is what the program is most
+                // likely stuck behind.
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    let mut ready = pty.writable().await?;
+                    match ready.try_io(|pty| pty.get_ref().write(rest)) {
+                        Ok(written) => rest = &rest[written?..],
+                        Err(_would_block) => {}
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
 
         Ok(())
     }
