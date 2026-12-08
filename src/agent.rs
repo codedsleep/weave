@@ -99,6 +99,20 @@ impl AgentTracker {
             .is_some_and(|last| now.duration_since(*last) < window)
     }
 
+    /// When the next pane to go quiet will: the soonest any pane now inside
+    /// its activity window falls out of it.
+    ///
+    /// Nothing happens at that moment. A pane stops counting as working
+    /// because of output that did not arrive, so whoever shows the state has
+    /// to know when to look again.
+    pub fn next_quiet(&self, now: Instant, window: Duration) -> Option<Instant> {
+        self.last_output
+            .values()
+            .map(|last| *last + window)
+            .filter(|quiet| *quiet > now)
+            .min()
+    }
+
     /// Resolve a pane's state.
     ///
     /// Output beats everything: an agent printing its way through a question
@@ -253,6 +267,30 @@ mod tests {
 
     fn patterns() -> Vec<String> {
         parse_list("do you want,(y/n)")
+    }
+
+    /// The moment to look again is the soonest any pane still counting as
+    /// working stops, and a pane that has already stopped is not waited for.
+    #[test]
+    fn the_next_pane_to_go_quiet_is_the_soonest_still_inside_its_window() {
+        let mut tracker = AgentTracker::default();
+        let now = Instant::now();
+        assert_eq!(tracker.next_quiet(now, WINDOW), None);
+
+        let long_ago = now.checked_sub(WINDOW * 2).expect("a while ago");
+        let recent = now.checked_sub(WINDOW / 4).expect("a moment ago");
+        let sooner = now.checked_sub(WINDOW / 2).expect("a moment ago");
+        tracker.note_output(PaneId(1), long_ago);
+        assert_eq!(tracker.next_quiet(now, WINDOW), None);
+
+        tracker.note_output(PaneId(2), recent);
+        tracker.note_output(PaneId(3), sooner);
+        assert_eq!(tracker.next_quiet(now, WINDOW), Some(sooner + WINDOW));
+
+        // At that moment the pane is quiet, and it is the other's turn.
+        let then = sooner + WINDOW;
+        assert!(!tracker.is_active(PaneId(3), then, WINDOW));
+        assert_eq!(tracker.next_quiet(then, WINDOW), Some(recent + WINDOW));
     }
 
     #[test]

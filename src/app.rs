@@ -140,6 +140,10 @@ impl Workspace {
 /// How often the panes' foreground jobs are re-read from `/proc`.
 const AGENT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
+/// How far off the run loop's timer is left when nothing is due. Thirty
+/// years, which is what tokio itself means by never.
+const NEVER: Duration = Duration::from_hours(24 * 365 * 30);
+
 #[cfg(test)]
 #[path = "app/screen_replay.rs"]
 mod screen_replay;
@@ -422,7 +426,9 @@ fn parse_picker_windows(listing: &str) -> Vec<(u32, String, usize)> {
 /// A message shown on the status line instead of returned to a caller.
 struct StatusMessage {
     text: String,
-    shown_for: Duration,
+    /// When it has had its time. A moment rather than an age, so that the
+    /// loop can sleep until then and not have to count its way there.
+    until: std::time::Instant,
 }
 
 /// A command the session declined to run, with a message meant for the user.
@@ -617,6 +623,14 @@ pub struct App {
     status_bar: bool,
     pane_titles: bool,
     tick_interval: Duration,
+    /// When the loop last ticked.
+    last_tick: std::time::Instant,
+    /// Something has happened since the last tick that a tick has not yet
+    /// looked at. See [`Self::next_wake`].
+    unsettled: bool,
+    /// Whether anything was still moving when the last tick ended. See
+    /// [`Self::tick_at`].
+    in_motion: bool,
     debug: DebugMode,
     last_tick_dt: Duration,
     last_dirty_cells: usize,
@@ -1032,6 +1046,9 @@ impl App {
             status_bar,
             pane_titles,
             tick_interval,
+            last_tick: std::time::Instant::now(),
+            unsettled: true,
+            in_motion: false,
             debug: DebugMode::from_enabled(debug),
             last_tick_dt: Duration::ZERO,
             last_dirty_cells: 0,
@@ -1955,13 +1972,13 @@ impl App {
         // from the attached client over the socket, and the signals a terminal
         // would send it must not take the session down with the client.
         let session_mode = self.session_rx.is_some();
-        let mut ticks = time::interval(self.tick_interval);
-        // A pane flooding output can hold the loop past a tick or two. The
-        // default behaviour then fires the missed ticks back to back, so a
-        // burst of output buys a burst of full redraws nobody can see; skipping
-        // them keeps the frame rate a ceiling rather than a quota.
-        ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-        let mut last_tick = time::Instant::now();
+        // The loop sleeps until something is due, and with nothing due it
+        // sleeps until something happens; see [`Self::next_wake`]. One timer,
+        // moved to wherever that is, and left this far off when it is nowhere.
+        let never = time::Instant::now() + NEVER;
+        let wake = time::sleep_until(never);
+        tokio::pin!(wake);
+        self.last_tick = std::time::Instant::now();
         // Constructing an `EventStream` requires a terminal on stdin, which a
         // session server does not have.
         let mut events = (!session_mode).then(EventStream::new);
@@ -1971,14 +1988,25 @@ impl App {
         let mut sighup = signal(SignalKind::hangup())?;
 
         while self.exit == ExitState::Running {
+            let due = self
+                .next_wake(std::time::Instant::now())
+                .map_or(never, time::Instant::from_std);
+            // Moving the timer is not free, and a pane pouring output comes
+            // round here far more often than what is due changes.
+            if wake.deadline() != due {
+                wake.as_mut().reset(due);
+            }
+            // Everything below but the timer and a pane's output is something
+            // a tick has yet to look at.
+            let mut happened = true;
+
             tokio::select! {
-                _ = ticks.tick() => {
-                    let now = time::Instant::now();
-                    let dt = now.duration_since(last_tick);
-                    last_tick = now;
-                    self.tick(dt).await?;
+                () = &mut wake => {
+                    happened = false;
+                    self.tick_at(std::time::Instant::now()).await?;
                 }
                 Some((id, bytes)) = self.output_rx.recv() => {
+                    happened = false;
                     // Bytes land in the emulator here; whether they amounted to
                     // anything is read off the screen at the agent poll, since
                     // an idle agent's cursor blink arrives here just as output
@@ -2032,17 +2060,14 @@ impl App {
             // interval: paint it now unless a frame just went out. The guard
             // means a full interval has passed, so this frame stands where the
             // scheduled tick would have — and it must do the tick's whole job.
-            // `last_render` is stamped before composing while the timer resets
-            // after, so under flooding output the next event can land in that
-            // gap and repeat this path before the tick's deadline arrives; a
-            // bare render here would starve `ticks.tick()` indefinitely and
-            // freeze everything only the tick advances.
+            // `last_render` is stamped before composing while the next tick is
+            // timed from after, so under flooding output the next event can
+            // land in that gap and repeat this path before the tick's deadline
+            // arrives; a bare render here would starve the timer indefinitely
+            // and freeze everything only the tick advances.
+            self.unsettled |= happened;
             if self.dirty && self.last_render.elapsed() >= self.tick_interval {
-                let now = time::Instant::now();
-                let dt = now.duration_since(last_tick);
-                last_tick = now;
-                self.tick(dt).await?;
-                ticks.reset();
+                self.tick_at(std::time::Instant::now()).await?;
             }
         }
 
@@ -3698,18 +3723,14 @@ impl App {
         tracing::info!("message: {text}");
         self.message = Some(StatusMessage {
             text,
-            shown_for: Duration::ZERO,
+            until: std::time::Instant::now() + MESSAGE_DURATION,
         });
         self.dirty = true;
     }
 
-    /// Age out a status message once it has had its time.
-    fn advance_message(&mut self, dt: Duration) {
-        let Some(message) = self.message.as_mut() else {
-            return;
-        };
-        message.shown_for += dt;
-        if message.shown_for >= MESSAGE_DURATION {
+    /// Take a status message down once it has had its time.
+    fn expire_message(&mut self, now: std::time::Instant) {
+        if self.message.as_ref().is_some_and(|message| now >= message.until) {
             self.message = None;
             self.dirty = true;
         }
@@ -4535,9 +4556,93 @@ impl App {
         self.force_full_repaint();
     }
 
+    /// When the loop next has to wake without anything having happened, if
+    /// it has to at all.
+    ///
+    /// The loop once ticked at the frame rate for as long as the session
+    /// lived, and a session spends nearly all of its life with nothing on
+    /// screen moving: 160 wake-ups a second to find that out was most of
+    /// what an idle session cost. Now it is asked what it is waiting for.
+    ///
+    /// Frames, while there is something to show for them: an animation part
+    /// way through, a screen that changed after the last frame went out, the
+    /// debug HUD, which is a reading of the frame rate. And one tick, a frame
+    /// from now, after anything but a pane's output has happened. That is
+    /// the promise the old loop made without meaning to, that whatever an
+    /// event left for the tick was seen to within a frame, and things have
+    /// come to lean on it: a key typed at an agent changes what its
+    /// indicator says without marking anything dirty.
+    ///
+    /// Otherwise the few things that come due by the clock alone: a status
+    /// message's time running out, the agent poll, and an agent's activity
+    /// window closing, which no event announces.
+    ///
+    /// Never sooner than a frame after the last tick, whatever is due, so the
+    /// frame rate stays a ceiling: a flood of output cannot buy more redraws
+    /// than anyone can see, and nothing here can be wrong in a way that
+    /// spins.
+    fn next_wake(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        let next_frame = self.last_tick + self.tick_interval;
+        if self.wants_frames() {
+            return Some(next_frame);
+        }
+
+        let message = self.message.as_ref().map(|message| message.until);
+        let agents = (self.options.flag("agent-status") && self.is_watched()).then(|| {
+            let poll = self.agents_polled + AGENT_POLL_INTERVAL;
+            let quiet = self.agents.next_quiet(now, self.agent_activity_window());
+            quiet.map_or(poll, |quiet| quiet.min(poll))
+        });
+
+        [message, agents]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|due| due.max(next_frame))
+    }
+
+    /// Whether the loop should be ticking at the frame rate.
+    fn wants_frames(&self) -> bool {
+        self.unsettled
+            || self.debug.is_enabled()
+            || self.is_animating()
+            // A screen nobody is watching is not drawn, so it stays dirty
+            // for as long as nobody is, and that is no reason to wake.
+            || (self.dirty && self.is_watched())
+    }
+
+    /// Whether anything is part way through moving.
+    fn is_animating(&self) -> bool {
+        !self.timeline.is_idle()
+            || self.picker.as_ref().is_some_and(Picker::is_animating)
+            // A closing pane is finished off by the tick after its tween
+            // ends, which is one more tick than the tween itself asks for.
+            || !self.current().closing.is_empty()
+    }
+
+    /// Tick, at `now`, by however long things have been moving.
+    ///
+    /// Which is the time since the last tick only if something was moving
+    /// then. The loop may have slept for an hour before the key that opened
+    /// this split, and an animation handed that hour as its first step would
+    /// be over before it was drawn.
+    async fn tick_at(&mut self, now: std::time::Instant) -> anyhow::Result<()> {
+        let dt = if self.in_motion {
+            now.saturating_duration_since(self.last_tick)
+        } else {
+            Duration::ZERO
+        };
+        self.last_tick = now;
+        self.tick(dt).await?;
+        self.in_motion = self.is_animating() || self.debug.is_enabled();
+
+        Ok(())
+    }
+
     async fn tick(&mut self, dt: Duration) -> anyhow::Result<()> {
         self.last_tick_dt = dt;
-        self.advance_message(dt);
+        self.unsettled = false;
+        self.expire_message(std::time::Instant::now());
         self.advance_animations(dt).await?;
         self.tick_agents().await;
         self.render()
@@ -5027,6 +5132,9 @@ impl App {
             status_bar: true,
             pane_titles: true,
             tick_interval: frame_interval(crate::config::DEFAULT_TARGET_FPS),
+            last_tick: std::time::Instant::now(),
+            unsettled: true,
+            in_motion: false,
             debug: DebugMode::Off,
             last_tick_dt: Duration::ZERO,
             last_dirty_cells: 0,
@@ -7481,9 +7589,193 @@ mod tests {
             Some("hello")
         );
 
-        // And it ages out.
-        app.advance_message(MESSAGE_DURATION);
+        // And it ages out, at the end of its time and not before.
+        let shown = std::time::Instant::now();
+        app.expire_message(shown + MESSAGE_DURATION / 2);
+        assert!(app.message.is_some());
+        app.expire_message(shown + MESSAGE_DURATION);
         assert!(app.message.is_none());
+    }
+
+    /// A session with someone watching and one frame behind it, which is
+    /// where every one of them spends most of its life.
+    async fn settled_app() -> (App, mpsc::UnboundedReceiver<ServerToClient>) {
+        let (backend, _handle) = mock_backend(PaneId(2));
+        let mut app = App::with_backend_for_test(backend, 80, 24, PaneId(1));
+        // A session server, which has no screen of its own: the client is
+        // all that watches it.
+        app.sink = OutputSink::Null;
+        let (client, frames) = client_channel();
+        app.attach_client(1, 80, 24, true, false, client).await;
+        app.tick_at(std::time::Instant::now())
+            .await
+            .expect("a frame renders");
+
+        (app, frames)
+    }
+
+    /// The point of all of it: a session with nothing going on is woken for
+    /// the agent poll, twice a second, and for nothing else.
+    #[tokio::test]
+    async fn a_settled_session_sleeps_until_the_agent_poll() {
+        let (app, _frames) = settled_app().await;
+
+        assert!(!app.wants_frames());
+        assert_eq!(
+            app.next_wake(std::time::Instant::now()),
+            Some(app.agents_polled + super::AGENT_POLL_INTERVAL)
+        );
+    }
+
+    /// And with the agent indicators turned off, or nobody there to see
+    /// them, for nothing at all.
+    #[tokio::test]
+    async fn a_session_with_nothing_due_is_not_woken() {
+        let (mut app, _frames) = settled_app().await;
+        app.execute(command("set-option -g agent-status off"))
+            .await
+            .expect("the option sets");
+        app.tick_at(std::time::Instant::now())
+            .await
+            .expect("a frame renders");
+        assert_eq!(app.next_wake(std::time::Instant::now()), None);
+
+        let (mut unwatched, _frames) = settled_app().await;
+        unwatched.drop_client(1, None);
+        unwatched.tick_at(std::time::Instant::now())
+            .await
+            .expect("a tick runs");
+        // Output nobody is there to be shown leaves the screen dirty for as
+        // long as nobody is, and that must not read as a frame to draw.
+        unwatched.dirty = true;
+        assert_eq!(unwatched.next_wake(std::time::Instant::now()), None);
+    }
+
+    /// Whatever an event left for the tick is seen to within a frame, as it
+    /// was when the loop never slept.
+    #[tokio::test]
+    async fn anything_that_happens_is_followed_by_a_tick_a_frame_later() {
+        let (mut app, _frames) = settled_app().await;
+
+        app.unsettled = true;
+        assert_eq!(
+            app.next_wake(std::time::Instant::now()),
+            Some(app.last_tick + app.tick_interval)
+        );
+
+        app.tick_at(std::time::Instant::now())
+            .await
+            .expect("a tick runs");
+        assert!(!app.wants_frames(), "and one tick settles it");
+    }
+
+    #[tokio::test]
+    async fn a_changed_screen_is_drawn_at_the_next_frame() {
+        let (mut app, _frames) = settled_app().await;
+
+        app.dirty = true;
+
+        assert_eq!(
+            app.next_wake(std::time::Instant::now()),
+            Some(app.last_tick + app.tick_interval)
+        );
+    }
+
+    /// A message comes down when its time is up even if nothing else happens
+    /// in those three seconds, so its time has to be something the loop
+    /// wakes for.
+    #[tokio::test]
+    async fn a_status_message_wakes_the_loop_when_its_time_is_up() {
+        let (mut app, _frames) = settled_app().await;
+        app.execute(command("set-option -g agent-status off"))
+            .await
+            .expect("the option sets");
+        app.execute(command("display-message hello"))
+            .await
+            .expect("the message shows");
+        let shown = std::time::Instant::now();
+        app.tick_at(shown).await.expect("a frame renders");
+
+        let due = app.next_wake(shown).expect("the message is waited for");
+        assert!(due > shown + MESSAGE_DURATION / 2);
+        assert!(due <= shown + MESSAGE_DURATION);
+
+        app.tick_at(due).await.expect("a tick runs");
+        // `tick` reads the clock itself, and the clock has not got there.
+        app.expire_message(due);
+        assert!(app.message.is_none());
+        assert!(app.dirty, "and the bar is redrawn without it");
+    }
+
+    /// An agent stops counting as working because of output that did not
+    /// arrive. Nothing announces that, so the loop has to be up to notice.
+    #[tokio::test]
+    async fn an_agent_going_quiet_wakes_the_loop() {
+        let (mut app, _frames) = settled_app().await;
+        let now = std::time::Instant::now();
+        let window = app.agent_activity_window();
+        // Polled a moment ago, so the poll is not what comes next.
+        app.agents_polled = now;
+        // Printed long enough ago to go quiet half a poll from now.
+        let quiet = now + super::AGENT_POLL_INTERVAL / 2;
+        let printed = quiet.checked_sub(window).expect("a while ago");
+        app.agents.note_output(PaneId(1), printed);
+
+        assert_eq!(app.next_wake(now), Some(quiet));
+    }
+
+    /// Nothing that is due can make the loop tick faster than it draws.
+    #[tokio::test]
+    async fn nothing_due_wakes_the_loop_sooner_than_a_frame() {
+        let (mut app, _frames) = settled_app().await;
+        let now = std::time::Instant::now();
+        app.last_tick = now;
+        // Long overdue, as it is after a client attaches to a session that
+        // nobody had been watching.
+        app.agents_polled = now.checked_sub(Duration::from_secs(60)).expect("a minute ago");
+
+        assert_eq!(app.next_wake(now), Some(now + app.tick_interval));
+    }
+
+    /// An animation runs at the frame rate until it is over, and then the
+    /// loop goes back to sleep.
+    #[tokio::test]
+    async fn an_animation_keeps_the_loop_awake_only_until_it_is_over() {
+        let (mut app, _frames) = settled_app().await;
+        app.execute(command("split-window -h")).await.expect("split");
+        let mut now = std::time::Instant::now();
+        app.tick_at(now).await.expect("a frame renders");
+
+        let mut frames = 0;
+        while app.is_animating() {
+            assert_eq!(app.next_wake(now), Some(app.last_tick + app.tick_interval));
+            now += app.tick_interval;
+            app.tick_at(now).await.expect("a frame renders");
+            frames += 1;
+            assert!(frames < 1_000, "the animation never ended");
+        }
+
+        assert!(frames > 10, "the split opened in {frames} frames");
+        assert!(!app.wants_frames());
+    }
+
+    /// The loop may have been asleep for an hour when a split is opened.
+    /// That hour is not time the split spent opening.
+    #[tokio::test]
+    async fn an_animation_is_not_handed_the_time_the_loop_spent_asleep() {
+        let (mut app, _frames) = settled_app().await;
+        let now = std::time::Instant::now();
+        app.last_tick = now.checked_sub(Duration::from_secs(3_600)).expect("an hour ago");
+
+        app.execute(command("split-window -h")).await.expect("split");
+        app.tick_at(now).await.expect("a frame renders");
+
+        assert!(app.is_animating(), "the split opened without being seen to");
+        // And from here on it is handed the time that passes.
+        app.tick_at(now + Duration::from_secs(1))
+            .await
+            .expect("a frame renders");
+        assert!(!app.timeline.has_leaf_rect_tween(PaneId(2)));
     }
 
     fn client_channel() -> (
