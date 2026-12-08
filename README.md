@@ -256,6 +256,8 @@ cargo bench                    # criterion benches for the diff and compose hot 
 cargo clippy -- -D warnings    # pedantic-clean
 ```
 
+[docs/benchmarks.md](docs/benchmarks.md) compares wv with tmux, zellij and herdr: startup, idle cost, keystroke latency and output floods. The harness that produced the numbers is in [benches/multiplexers](benches/multiplexers/README.md).
+
 ## Acknowledgements
 
 - [Hyprland](https://hypr.land) — motion-feel reference for the animation curves.
