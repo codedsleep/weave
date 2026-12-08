@@ -182,6 +182,11 @@ impl Picker {
         self.open.advance(dt)
     }
 
+    /// Whether the box is part way through opening or folding up.
+    pub fn is_animating(&self) -> bool {
+        self.open.elapsed < self.open.duration
+    }
+
     /// Whether the picker has finished closing and should be dropped.
     pub fn is_finished(&self) -> bool {
         self.closing && self.open.elapsed >= self.open.duration
@@ -309,6 +314,23 @@ mod tests {
             PickerRow::session("scratch".to_owned(), 1, false, false),
             PickerRow::window("scratch".to_owned(), 1, "shell", 1, false, false),
         ]
+    }
+
+    /// What keeps the session drawing frames while the box moves, and lets
+    /// it stop once the box is still.
+    #[test]
+    fn a_picker_is_animating_while_it_opens_and_while_it_closes() {
+        let mut picker = Picker::new(rows());
+        assert!(picker.is_animating());
+
+        picker.advance(PICKER_TWEEN_DURATION);
+        assert!(!picker.is_animating());
+
+        picker.close();
+        assert!(picker.is_animating());
+        picker.advance(PICKER_TWEEN_DURATION);
+        assert!(!picker.is_animating());
+        assert!(picker.is_finished());
     }
 
     #[test]
