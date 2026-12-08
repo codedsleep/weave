@@ -207,6 +207,12 @@ enum Input {
         /// nothing here is waiting on. The same signal, heard here, says when
         /// to go and ask it.
         resized: Signal,
+        /// What had already been typed when the terminal was opened. Asking
+        /// crossterm anything has it read the terminal dry, so those keys
+        /// are in its hands from then on and the terminal will not be heard
+        /// from again on their account: they are handed over first, without
+        /// waiting.
+        typed_ahead: Vec<io::Result<Event>>,
     },
     /// crossterm's stream, for a terminal that is not on stdin: crossterm
     /// then opens `/dev/tty` for itself, and there is nothing here to wait on.
@@ -226,8 +232,12 @@ impl Input {
             Ok((stdin, resized)) => {
                 // Asked once before anything is waited for, which is what has
                 // crossterm start listening for resizes at all.
-                let _ = crossterm::event::poll(Duration::ZERO);
-                Self::Terminal { stdin, resized }
+                let typed_ahead = pending_events();
+                Self::Terminal {
+                    stdin,
+                    resized,
+                    typed_ahead,
+                }
             }
             Err(error) => {
                 tracing::debug!("reading the terminal through crossterm's stream: {error:#}");
@@ -244,7 +254,15 @@ impl Input {
     async fn next(&mut self) -> Option<Vec<io::Result<Event>>> {
         match self {
             Self::Stream(events) => events.next().await.map(|event| vec![event]),
-            Self::Terminal { stdin, resized } => loop {
+            Self::Terminal {
+                stdin,
+                resized,
+                typed_ahead,
+            } => loop {
+                if !typed_ahead.is_empty() {
+                    return Some(std::mem::take(typed_ahead));
+                }
+
                 tokio::select! {
                     ready = stdin.readable() => match ready {
                         // Cleared after crossterm has read the terminal dry,
