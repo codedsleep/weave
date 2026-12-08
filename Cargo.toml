@@ -18,7 +18,6 @@ crossterm = { version = "0.28", features = ["event-stream", "serde"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tokio = { version = "1", features = ["rt", "macros", "io-util", "time", "sync", "signal", "net", "process"] }
 portable-pty = "0.8"
-vt100 = "0.15"
 # Built from git because no crates.io release wraps libghostty-vt 1.x yet
 # (0.2.2 pins a pre-1.0 Ghostty). This rev builds libghostty-vt 1.0.2, pinned
 # in its build script by Ghostty commit 573c4a2. Move to a crates.io version

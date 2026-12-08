@@ -1,11 +1,11 @@
 //! Client/server session layer: a daemon owns the panes, a thin client owns the
 //! terminal.
 //!
-//! `wv` spawns a server process holding every PTY, the vt100 state, the layout
-//! tree and the renderer. The client attaches over a unix socket, forwards
-//! input and resizes, and writes back the rendered frames. Detaching drops the
-//! connection while the server keeps running, which is what makes panes survive
-//! without an external multiplexer.
+//! `wv` spawns a server process holding every PTY, each pane's emulator, the
+//! layout tree and the renderer. The client attaches over a unix socket,
+//! forwards input and resizes, and writes back the rendered frames. Detaching
+//! drops the connection while the server keeps running, which is what makes
+//! panes survive without an external multiplexer.
 
 pub mod client;
 pub mod launch;
