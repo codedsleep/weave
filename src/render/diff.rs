@@ -343,14 +343,14 @@ fn emitted_char(ch: char) -> char {
 fn spills_right(back: &Surface, ch: char, index: usize) -> bool {
     back.width != 0
         && index < back.cells.len()
-        && index % usize::from(back.width) != 0
+        && !index.is_multiple_of(usize::from(back.width))
         && surface::char_width(ch) == 1
 }
 
 /// Whether the cell at `index` is the second column of a wide character, as
 /// opposed to a continuation left behind on its own.
 fn covered_by_wide(back: &Surface, index: usize) -> bool {
-    if back.width == 0 || index % usize::from(back.width) == 0 {
+    if back.width == 0 || index.is_multiple_of(usize::from(back.width)) {
         return false;
     }
 
@@ -440,20 +440,20 @@ fn emit_style(
     // nothing — so an underline left on at the end of one frame would carry
     // into the plain cells at the start of the next. Those are painted in
     // index order, top-left first: thin white lines in the corner.
-    let reset_attrs = current_style.map_or(true, |style| style.attrs != next_style.attrs);
+    let reset_attrs = current_style.is_none_or(|style| style.attrs != next_style.attrs);
     if reset_attrs {
         queue!(queue_buf, SetAttribute(Attribute::Reset))?;
     }
 
-    if current_style.map_or(true, |style| style.fg != next_style.fg) || reset_attrs {
+    if current_style.is_none_or(|style| style.fg != next_style.fg) || reset_attrs {
         queue!(queue_buf, SetForegroundColor(next_style.fg))?;
     }
 
-    if current_style.map_or(true, |style| style.bg != next_style.bg) || reset_attrs {
+    if current_style.is_none_or(|style| style.bg != next_style.bg) || reset_attrs {
         queue!(queue_buf, SetBackgroundColor(next_style.bg))?;
     }
 
-    if current_style.map_or(true, |style| style.attrs != next_style.attrs) {
+    if current_style.is_none_or(|style| style.attrs != next_style.attrs) {
         queue!(
             queue_buf,
             SetAttributes(to_crossterm_attrs(next_style.attrs))

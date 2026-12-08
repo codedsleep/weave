@@ -12,8 +12,8 @@ fn changed_surfaces(percent: usize) -> (Surface, Surface) {
     let mut back = Surface::new(WIDTH, HEIGHT);
     let changed = back.cells.len() * percent / 100;
 
-    for index in 0..changed {
-        back.cells[index] = marker_cell(index);
+    for (index, cell) in back.cells.iter_mut().enumerate().take(changed) {
+        *cell = marker_cell(index);
     }
 
     (front, back)
