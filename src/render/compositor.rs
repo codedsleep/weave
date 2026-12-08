@@ -85,14 +85,13 @@ pub fn focused_cursor(
         return None;
     };
     let pane = panes.iter().find(|candidate| candidate.id() == focused)?;
-    if pane.screen().hide_cursor() {
-        return None;
-    }
+    // Hidden by the pane's program.
+    let cursor = pane.cursor()?;
 
     // The same rectangle `compose_node` blits the pane into, so the cursor
     // tracks the pane through a resize tween instead of jumping at the end.
     let content = frect_to_screen_rect(*rect_current).content();
-    let (row, col) = pane.screen().cursor_position();
+    let (row, col) = (cursor.row, cursor.col);
 
     // A pane whose emulator grid is still the old size can have its cursor
     // outside the rect it is drawn in; the blit clips those cells away, and

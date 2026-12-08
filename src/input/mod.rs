@@ -7,7 +7,7 @@
 //! to disambiguate it by timing.
 //!
 //! The kitty keyboard protocol fixes both, and a pane's program opts into it
-//! (see [`crate::term::query`]). Keys are then encoded against the flags that
+//! (see [`crate::term::pane::Pane::keyboard_flags`]). Keys are then encoded against the flags that
 //! pane asked for, which is why encoding takes them as an argument.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};

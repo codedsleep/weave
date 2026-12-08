@@ -67,10 +67,9 @@ impl AgentTracker {
             return false;
         };
 
-        !self
-            .last_output
+        self.last_output
             .get(&pane)
-            .is_some_and(|printed| *printed > *typed + grace)
+            .is_none_or(|printed| *printed <= *typed + grace)
     }
 
     /// Record the command a pane is currently running, as of the last poll.

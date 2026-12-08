@@ -2935,7 +2935,7 @@ impl App {
                     .keymap
                     .all_bindings()
                     .into_iter()
-                    .filter(|(name, _, _)| table.as_ref().map_or(true, |wanted| wanted == name))
+                    .filter(|(name, _, _)| table.as_ref().is_none_or(|wanted| wanted == name))
                     .map(|(name, key, binding)| {
                         format!(
                             "bind-key -T {name} {}{}",

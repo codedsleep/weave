@@ -12,26 +12,38 @@
 //! a full repaint — and compare. A fresh terminal shows the truth, so anything
 //! client one shows that client two does not is corruption.
 
+use crossterm::style::Color;
 use tokio::sync::mpsc;
 
 use super::App;
 use crate::backend::{PaneBackend, PaneId};
 use crate::session::protocol::ServerToClient;
 use crate::session::sink::OutputSink;
+use crate::term::cell::Cell;
+use crate::term::pane::Pane;
 use tokio::time::Duration;
 
 /// A terminal on the other end of a client socket.
+///
+/// It is a [`Pane`], because a pane is a terminal emulator with a readable
+/// screen and that is all a client's terminal has to be here. Using the same
+/// emulator on both ends also means a difference between two replays is a
+/// difference in the frames they were sent, not in how two emulators read
+/// them.
 struct Replay {
-    parser: vt100::Parser,
+    terminal: Pane,
     rx: mpsc::UnboundedReceiver<ServerToClient>,
 }
+
+/// One cell as corruption shows up in it: the character and its colours.
+type Shown = (char, Color, Color);
 
 impl Replay {
     fn new(cols: u16, rows: u16) -> (Self, mpsc::UnboundedSender<ServerToClient>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (
             Self {
-                parser: vt100::Parser::new(rows, cols, 0),
+                terminal: Pane::new(PaneId(0), cols, rows),
                 rx,
             },
             tx,
@@ -42,28 +54,41 @@ impl Replay {
     fn drain(&mut self) {
         while let Ok(message) = self.rx.try_recv() {
             if let ServerToClient::Frame(bytes) = message {
-                self.parser.process(&bytes);
+                // A frame asks nothing of the terminal it is written to, so
+                // there are no replies to send anywhere.
+                self.terminal.process(&bytes);
             }
         }
     }
 
+    /// The client's terminal was resized, as the user dragging its window.
+    fn resize(&mut self, cols: u16, rows: u16) {
+        self.terminal.resize(cols, rows);
+    }
+
     /// The visible screen as rows of `(char, fg, bg)`, which is what corruption
     /// shows up in.
-    fn screen(&self) -> Vec<Vec<(String, vt100::Color, vt100::Color)>> {
-        let (rows, cols) = self.parser.screen().size();
+    fn screen(&self) -> Vec<Vec<Shown>> {
+        let (cols, rows) = self.terminal.size();
         (0..rows)
             .map(|row| {
                 (0..cols)
                     .map(|col| {
-                        self.parser.screen().cell(row, col).map_or_else(
-                            || (String::new(), vt100::Color::Default, vt100::Color::Default),
-                            |cell| (cell.contents(), cell.fgcolor(), cell.bgcolor()),
-                        )
+                        let cell = self.terminal.cell(col, row).unwrap_or_default();
+                        (cell.ch, cell.fg, cell.bg)
                     })
                     .collect()
             })
             .collect()
     }
+}
+
+/// A row's characters as a line of text, for a failure message.
+fn text(row: &[Shown]) -> String {
+    row.iter()
+        .map(|(ch, _, _)| *ch)
+        .filter(|ch| *ch != Cell::CONTINUATION)
+        .collect()
 }
 
 /// Compare two replays row by row, so a failure names the row that differs.
@@ -82,8 +107,8 @@ fn assert_same_screen(seen: &Replay, truth: &Replay, what: &str) {
             left,
             right,
             "{what}: row {index} is not what a fresh repaint shows\n  showing: {:?}\n  should be: {:?}",
-            left.iter().map(|(ch, _, _)| ch.as_str()).collect::<String>(),
-            right.iter().map(|(ch, _, _)| ch.as_str()).collect::<String>(),
+            text(left),
+            text(right),
         );
     }
 }
@@ -167,7 +192,7 @@ async fn a_client_that_resizes_is_repainted_even_when_the_session_does_not_move(
 
     // The user drags the bigger window: its terminal reflows, and the session
     // is still measured by the 80x24 one.
-    resizer.parser.set_size(28, 96);
+    resizer.resize(96, 28);
     app.resize_client(2, 96, 28).await;
     tick(&mut app).await;
     resizer.drain();
@@ -187,7 +212,7 @@ async fn a_resized_client_shows_the_new_layout() {
     tick(&mut app).await;
     client.drain();
 
-    client.parser.set_size(30, 100);
+    client.resize(100, 30);
     app.resize_client(1, 100, 30).await;
     tick(&mut app).await;
     client.drain();
@@ -246,8 +271,8 @@ async fn the_margin_of_an_oversized_terminal_is_left_blank() {
     for (index, row) in rows.iter().enumerate().skip(24) {
         for (col, (ch, _, bg)) in row.iter().enumerate() {
             assert_eq!(
-                (ch.as_str(), *bg),
-                ("", vt100::Color::Default),
+                (*ch, *bg),
+                (' ', Color::Reset),
                 "row {index} column {col} is outside the session and not blank"
             );
         }
@@ -334,6 +359,6 @@ async fn print_pane_size() {
     let mut app = app(120, 32);
     let (_c, frames) = Replay::new(120, 32);
     app.attach_client(1, 120, 32, true, false, frames).await;
-    let (rows, cols) = app.pane(PaneId(1)).expect("pane").screen().size();
+    let (cols, rows) = app.pane(PaneId(1)).expect("pane").size();
     println!("PANE GRID: {cols}x{rows}");
 }

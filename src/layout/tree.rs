@@ -418,7 +418,7 @@ impl Node {
                     return;
                 };
 
-                if best.map_or(true, |candidate| overlap > candidate.overlap) {
+                if best.is_none_or(|candidate| overlap > candidate.overlap) {
                     *best = Some(NeighborCandidate {
                         pane: *pane,
                         overlap,

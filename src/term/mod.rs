@@ -3,9 +3,9 @@
 #[allow(dead_code)]
 pub mod cell;
 #[allow(dead_code)]
-pub mod pane;
+pub mod emulator;
 #[allow(dead_code)]
-pub mod query;
+pub mod pane;
 #[allow(dead_code)]
 pub mod surface;
 

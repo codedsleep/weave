@@ -22,6 +22,13 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[tokio::test]
 async fn session_survives_detach_and_serves_several_clients() -> anyhow::Result<()> {
+    // The app owns its panes' emulators, and those belong to the thread that
+    // made them. It is spawned onto this thread rather than onto the runtime,
+    // which is also how `wv` itself runs it.
+    tokio::task::LocalSet::new().run_until(lifecycle()).await
+}
+
+async fn lifecycle() -> anyhow::Result<()> {
     let runtime_dir = test_runtime_dir();
     std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir);
     // `cat` echoes through the PTY without a prompt, which keeps assertions
@@ -38,7 +45,7 @@ async fn session_survives_detach_and_serves_several_clients() -> anyhow::Result<
         ..Args::default()
     };
     let app = App::new(80, 24, &args).into_session(session_rx);
-    let session = tokio::spawn(async move { app.run().await });
+    let session = tokio::task::spawn_local(async move { app.run().await });
 
     // Attach, and confirm the server paints the screen for its new client.
     let mut client = attach(&socket, 80, 24).await?;

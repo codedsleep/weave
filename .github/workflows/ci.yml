@@ -1,0 +1,71 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component clippy --no-self-update
+
+      - name: Install Zig
+        run: .github/scripts/install-zig.sh
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+  # The release is a static binary, and the emulator is a C library linked
+  # into it. Whether that still links without a libc to lean on is only
+  # otherwise found out when a tag is pushed, which is too late to learn it.
+  musl:
+    name: static x86_64-unknown-linux-musl
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-C strip=symbols"
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup target add x86_64-unknown-linux-musl
+
+      - name: Install Zig
+        run: .github/scripts/install-zig.sh
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-unknown-linux-musl
+
+      - name: Build
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl
+
+      - name: Check the binary is static
+        run: |
+          set -eu
+          bin=target/x86_64-unknown-linux-musl/release/wv
+          file "$bin"
+          file "$bin" | grep -Eq 'static(ally|-pie) linked'
+          if readelf -d "$bin" | grep -q NEEDED; then
+            echo "the binary depends on a shared library" >&2
+            exit 1
+          fi

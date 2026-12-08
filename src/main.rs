@@ -10,7 +10,7 @@ use std::time::Duration;
 
 const LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const LOG_ARCHIVE_COUNT: u8 = 3;
-const LOG_ROTATION_CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const LOG_ROTATION_CHECK_INTERVAL: Duration = Duration::from_mins(5);
 
 fn init_tracing() -> anyhow::Result<()> {
     let log_path = log_path()?;
