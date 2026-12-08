@@ -2,7 +2,7 @@
 name = "weave"
 version = "0.1.1"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.96"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/codedsleep/wv"
 
@@ -19,6 +19,17 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tokio = { version = "1", features = ["rt", "macros", "io-util", "time", "sync", "signal", "net", "process"] }
 portable-pty = "0.8"
 vt100 = "0.15"
+# Built from git because no crates.io release wraps libghostty-vt 1.x yet
+# (0.2.2 pins a pre-1.0 Ghostty). This rev builds libghostty-vt 1.0.2, pinned
+# in its build script by Ghostty commit 573c4a2. Move to a crates.io version
+# once one wraps 1.x.
+#
+# `kitty-graphics` is on for the opposite of its name. The C library speaks
+# the kitty graphics protocol whether or not this feature is set; the feature
+# only exposes the Rust API for it, and that API holds the one switch that
+# turns the protocol off. A pane redrawn through weave's own cell grid cannot
+# show images, so the emulator must not tell programs it can.
+libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "89a9fb1ff115026ec3c0c52953f9fe8ba520b96c", default-features = false, features = ["kitty-graphics"] }
 bytes = "1"
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
