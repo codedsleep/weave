@@ -45,6 +45,12 @@ impl Cell {
     pub fn is_continuation(self) -> bool {
         self.ch == Self::CONTINUATION
     }
+
+    /// Whether the cell is one column of plain ASCII: neither half of a wide
+    /// character, so nothing beside it depends on it.
+    pub fn is_narrow_ascii(self) -> bool {
+        self.ch.is_ascii() && !self.is_continuation()
+    }
 }
 
 impl Default for Cell {
