@@ -5,14 +5,17 @@
 //! panes, layout, animation — lives in the server, which is what lets the
 //! client come and go.
 
-use std::io::Write;
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Context;
 use crossterm::event::{Event, EventStream};
 use futures::StreamExt;
+use tokio::io::unix::AsyncFd;
+use tokio::io::Interest;
 use tokio::net::UnixStream;
+use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::sync::mpsc;
 
 use super::protocol::{
@@ -102,7 +105,7 @@ pub async fn run(stream: UnixStream, name: &str) -> anyhow::Result<ClientOutcome
     .await
     .context("failed to send attach handshake")?;
 
-    let mut events = EventStream::new();
+    let mut input = Input::open();
     let mut stdout = std::io::stdout();
     tracing::info!("attached to session {name} at {cols}x{rows}");
 
@@ -157,20 +160,25 @@ pub async fn run(stream: UnixStream, name: &str) -> anyhow::Result<ClientOutcome
                         None => return Ok(ClientOutcome::ConnectionLost),
                     }
                 }
-                event = events.next() => {
-                    match event {
-                        Some(Ok(Event::Resize(cols, rows))) => {
-                            write_frame(&mut write_half, &ClientToServer::Resize { cols, rows }).await?;
+                events = input.next() => {
+                    // stdin closed: nothing more can be sent, so leave the
+                    // session running rather than killing its panes.
+                    let Some(events) = events else {
+                        return Ok(ClientOutcome::Detached);
+                    };
+
+                    for event in events {
+                        match event {
+                            Ok(Event::Resize(cols, rows)) => {
+                                write_frame(&mut write_half, &ClientToServer::Resize { cols, rows }).await?;
+                            }
+                            Ok(event) => {
+                                write_frame(&mut write_half, &ClientToServer::Input(event)).await?;
+                            }
+                            Err(error) => {
+                                tracing::warn!("terminal input error: {error:#}");
+                            }
                         }
-                        Some(Ok(event)) => {
-                            write_frame(&mut write_half, &ClientToServer::Input(event)).await?;
-                        }
-                        Some(Err(error)) => {
-                            tracing::warn!("terminal input error: {error:#}");
-                        }
-                        // stdin closed: nothing more can be sent, so leave the
-                        // session running rather than killing its panes.
-                        None => return Ok(ClientOutcome::Detached),
                     }
                 }
             }
@@ -181,6 +189,110 @@ pub async fn run(stream: UnixStream, name: &str) -> anyhow::Result<ClientOutcome
     reader.abort();
 
     result
+}
+
+/// Where the client's keys come from.
+enum Input {
+    /// The terminal on stdin, waited on by the client's own loop.
+    ///
+    /// crossterm's stream would do the waiting on a thread of its own and
+    /// wake this one when something came, which puts a second wake-up between
+    /// every key and the session, and a thread that last ran a keystroke ago
+    /// is slow to wake. Here the loop waits on the terminal itself. crossterm
+    /// still does all the reading and all the parsing, so a key is the same
+    /// event it always was.
+    Terminal {
+        stdin: AsyncFd<io::Stdin>,
+        /// crossterm hears of a resize through a pipe of its own, which
+        /// nothing here is waiting on. The same signal, heard here, says when
+        /// to go and ask it.
+        resized: Signal,
+    },
+    /// crossterm's stream, for a terminal that is not on stdin: crossterm
+    /// then opens `/dev/tty` for itself, and there is nothing here to wait on.
+    Stream(EventStream),
+}
+
+impl Input {
+    fn open() -> Self {
+        let stdin = io::stdin();
+        if !stdin.is_terminal() {
+            return Self::Stream(EventStream::new());
+        }
+
+        let waited = AsyncFd::with_interest(stdin, Interest::READABLE)
+            .and_then(|stdin| Ok((stdin, signal(SignalKind::window_change())?)));
+        match waited {
+            Ok((stdin, resized)) => {
+                // Asked once before anything is waited for, which is what has
+                // crossterm start listening for resizes at all.
+                let _ = crossterm::event::poll(Duration::ZERO);
+                Self::Terminal { stdin, resized }
+            }
+            Err(error) => {
+                tracing::debug!("reading the terminal through crossterm's stream: {error:#}");
+                Self::Stream(EventStream::new())
+            }
+        }
+    }
+
+    /// Wait for input and return all of it that has arrived, or `None` once
+    /// there will be no more.
+    ///
+    /// Safe to drop part way through, which `select!` does whenever a frame
+    /// arrives first: events are only taken from crossterm on the way out.
+    async fn next(&mut self) -> Option<Vec<io::Result<Event>>> {
+        match self {
+            Self::Stream(events) => events.next().await.map(|event| vec![event]),
+            Self::Terminal { stdin, resized } => loop {
+                tokio::select! {
+                    ready = stdin.readable() => match ready {
+                        // Cleared after crossterm has read the terminal dry,
+                        // so the next wait is for something new.
+                        Ok(mut ready) => {
+                            let events = pending_events();
+                            ready.clear_ready();
+                            if !events.is_empty() {
+                                return Some(events);
+                            }
+                        }
+                        Err(error) => return Some(vec![Err(error)]),
+                    },
+                    _ = resized.recv() => {
+                        let events = pending_events();
+                        if !events.is_empty() {
+                            return Some(events);
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Every event crossterm can produce without waiting.
+fn pending_events() -> Vec<io::Result<Event>> {
+    let mut events = Vec::new();
+
+    loop {
+        match crossterm::event::poll(Duration::ZERO) {
+            Ok(true) => {
+                let event = crossterm::event::read();
+                let failed = event.is_err();
+                events.push(event);
+                if failed {
+                    break;
+                }
+            }
+            Ok(false) => break,
+            Err(error) => {
+                events.push(Err(error));
+                break;
+            }
+        }
+    }
+
+    events
 }
 
 #[cfg(test)]
