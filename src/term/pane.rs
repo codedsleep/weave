@@ -203,12 +203,13 @@ fn clip_wide(cell: Cell, room_for_wide: bool) -> Cell {
 #[cfg(test)]
 mod tests {
     use crossterm::style::Color;
+    use proptest::prelude::*;
 
     use super::{CursorPos, Pane};
     use crate::backend::PaneId;
     use crate::layout::geometry::Rect;
     use crate::term::cell::Cell;
-    use crate::term::surface::Surface;
+    use crate::term::surface::{char_width, Surface};
 
     /// `split-window -l 10%` on a short window leaves the new pane smaller than
     /// its own border, and `Rect::content` saturates that to nothing. A pane
@@ -428,5 +429,177 @@ mod tests {
         }
 
         assert_eq!(pane.keyboard_flags(), 0);
+    }
+
+    #[test]
+    fn a_device_attributes_query_without_a_parameter_is_answered() {
+        let mut pane = Pane::new(PaneId(1), 80, 24);
+
+        assert_eq!(pane.process(b"\x1b[c"), b"\x1b[?1;2c".to_vec());
+    }
+
+    /// Replies come back in the order the queries were asked, which is the
+    /// only way a program can tell which answer is which.
+    #[test]
+    fn several_queries_in_one_read_are_answered_in_order() {
+        let mut pane = Pane::new(PaneId(1), 80, 24);
+
+        assert_eq!(
+            pane.process(b"\x1b[>c\x1b[5n\x1b[6n"),
+            b"\x1b[>0;10;1c\x1b[0n\x1b[1;1R".to_vec()
+        );
+    }
+
+    /// A PTY read ends wherever the kernel's buffer did, which is as often as
+    /// not in the middle of a sequence.
+    #[test]
+    fn a_query_split_across_reads_is_still_answered() {
+        let mut pane = Pane::new(PaneId(1), 80, 24);
+
+        assert_eq!(pane.process(b"out\x1b["), Vec::<u8>::new());
+        assert_eq!(pane.process(b"0c"), b"\x1b[?1;2c".to_vec());
+    }
+
+    #[test]
+    fn a_cursor_move_split_across_reads_still_lands() {
+        let mut pane = Pane::new(PaneId(1), 80, 24);
+
+        pane.process(b"\x1b[12;");
+        pane.process(b"34f");
+
+        assert_eq!(pane.cursor(), Some(CursorPos { col: 33, row: 11 }));
+    }
+
+    /// Only a plain numeric HVP is a cursor move. A private-marker sequence
+    /// that happens to end in `f` means something else entirely.
+    #[test]
+    fn a_private_sequence_ending_in_f_does_not_move_the_cursor() {
+        let mut pane = Pane::new(PaneId(1), 80, 24);
+
+        pane.process(b"ab\x1b[?7f");
+
+        assert_eq!(pane.cursor(), Some(CursorPos { col: 2, row: 0 }));
+    }
+
+    /// `CSI number u` is how the keyboard protocol spells a *key*, not a
+    /// request about it. Nothing sends one to a terminal, and taking it for a
+    /// request would change the pane's flags behind its program's back.
+    #[test]
+    fn a_bare_numeric_csi_u_is_not_a_keyboard_request() {
+        let mut pane = Pane::new(PaneId(1), 80, 24);
+
+        assert_eq!(pane.process(b"\x1b[27u"), Vec::<u8>::new());
+        assert_eq!(pane.keyboard_flags(), 0);
+    }
+
+    /// An ESC inside a string sequence ends it and starts a new sequence, as
+    /// it does in xterm. Otherwise an unterminated title would hide the DA1
+    /// fence a shell is blocked on.
+    #[test]
+    fn an_escape_inside_a_string_sequence_aborts_it() {
+        let mut pane = Pane::new(PaneId(1), 80, 24);
+
+        assert_eq!(pane.process(b"\x1b]2;title\x1b[0c"), b"\x1b[?1;2c".to_vec());
+    }
+
+    /// A program that opens a string sequence and never closes it must not be
+    /// able to make its pane hold everything it prints from then on, or to
+    /// keep the rest of its output off the screen once it does close it.
+    #[test]
+    fn an_unterminated_string_sequence_does_not_swallow_the_stream() {
+        let mut pane = Pane::new(PaneId(1), 80, 24);
+
+        let mut flood = b"\x1b]2;".to_vec();
+        flood.resize(flood.len() + (1 << 20), b'x');
+        for chunk in flood.chunks(8192) {
+            assert_eq!(pane.process(chunk), Vec::<u8>::new());
+        }
+        pane.process(b"\x07hello");
+
+        assert_eq!(pane.capture_lines(), ["hello"]);
+        assert!(
+            pane.title().map_or(0, str::len) <= 4096,
+            "a megabyte of title was kept"
+        );
+    }
+
+    /// What a pane is sent between two frames: output, or a new size.
+    #[derive(Debug, Clone)]
+    enum Step {
+        Output(Vec<u8>),
+        Resize(u16, u16),
+    }
+
+    /// The pieces escape sequences are made of, so that random output spends
+    /// its time inside the parser's states rather than printing noise.
+    const FRAGMENTS: &[&[u8]] = &[
+        b"\x1b[", b"\x1b]", b"\x1bP", b"\x1b_", b"\x1b^", b"\x1b\\", b"\x07", b"\x1b",
+        b"\x1b[?", b"\x1b[>", b"\x1b[<", b"\x1b[=", b"\x1b(0", b"\x1b7", b"\x1b8", b"\x1bM",
+        b";", b":", b"0", b"1", b"2", b"9", b"38", b"48", b"1049", b"2026", b"65535", b"99999999",
+        b"m", b"H", b"f", b"J", b"K", b"L", b"M", b"P", b"@", b"X", b"S", b"T", b"r", b"h", b"l",
+        b"n", b"c", b"u", b"t", b"q", b"$p", b" q", b"A", b"B", b"C", b"D", b"E", b"G", b"d",
+        b"\r", b"\n", b"\t", b"\x08", b"\x0e", b"\x0f", b"\x7f", b"\x00", b"\x9b", b"\x90",
+        b"text", b" ", "\u{754c}".as_bytes(), "\u{1f600}".as_bytes(), "e\u{301}".as_bytes(),
+        "\u{1f468}\u{200d}\u{1f469}".as_bytes(), "\u{fe0f}".as_bytes(), b"\xff", b"\xc3", b"\xf0\x9f",
+        // Characters the emulator and the renderer measure differently.
+        "\u{2764}".as_bytes(), "\u{2764}\u{fe0f}".as_bytes(), "\u{1f1ec}\u{1f1e7}".as_bytes(),
+        "\u{200d}".as_bytes(), "\u{fe0e}".as_bytes(), "\u{1f3fd}".as_bytes(), "\u{261d}".as_bytes(),
+    ];
+
+    fn step() -> impl Strategy<Value = Step> {
+        let fragment = prop_oneof![
+            4 => proptest::sample::select(FRAGMENTS).prop_map(<[u8]>::to_vec),
+            1 => proptest::collection::vec(any::<u8>(), 0..24),
+        ];
+        let output = proptest::collection::vec(fragment, 0..48)
+            .prop_map(|pieces| Step::Output(pieces.concat()));
+
+        prop_oneof![
+            6 => output,
+            1 => (0_u16..140, 0_u16..50).prop_map(|(cols, rows)| Step::Resize(cols, rows)),
+        ]
+    }
+
+    proptest! {
+        /// A pane's output is whatever its program writes, and a program can
+        /// write anything. Whatever arrives, at whatever size, the pane has
+        /// to stay standing, keep the size it was last given, and hand the
+        /// renderer rows it can draw.
+        #[test]
+        fn no_output_or_resize_breaks_a_pane(steps in proptest::collection::vec(step(), 1..40)) {
+            let mut pane = Pane::new(PaneId(1), 40, 12);
+            let mut expected = (40, 12);
+
+            for step in &steps {
+                match step {
+                    Step::Output(bytes) => {
+                        pane.process(bytes);
+                    }
+                    Step::Resize(cols, rows) => {
+                        pane.resize(*cols, *rows);
+                        expected = ((*cols).max(super::MIN_GRID), (*rows).max(super::MIN_GRID));
+                    }
+                }
+
+                let (cols, rows) = pane.size();
+                prop_assert_eq!((cols, rows), expected);
+                prop_assert!(pane.capture_lines().len() <= usize::from(rows));
+
+                for row in 0..rows {
+                    for col in 0..cols {
+                        let here = pane.cell(col, row).expect("cell is on the grid");
+                        let followed = pane
+                            .cell(col + 1, row)
+                            .is_some_and(Cell::is_continuation);
+                        let wide = !here.is_continuation() && char_width(here.ch) == 2;
+                        prop_assert_eq!(wide, followed, "row {} col {}: {:?}", row, col, here.ch);
+                    }
+                }
+
+                if let Some(cursor) = pane.cursor() {
+                    prop_assert!(cursor.col < cols && cursor.row < rows);
+                }
+            }
+        }
     }
 }
