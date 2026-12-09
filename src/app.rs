@@ -247,6 +247,40 @@ fn queue_cursor<W: std::io::Write>(
     )
 }
 
+/// Open a frame: ask the terminal to go on showing what it has until
+/// [`queue_frame_close`], and take the cursor off the screen meanwhile.
+///
+/// A frame is painted a run of cells at a time, top to bottom, and a terminal
+/// reads it in whatever pieces it arrives in: four or five for a frame that
+/// moves two panes, read straight off a local PTY, and a packet at a time
+/// over SSH. A terminal that draws between two of those pieces shows the top
+/// of this frame over the bottom of the last one. Asked to hold — synchronized
+/// output, DEC private mode 2026 — it shows the last frame until this one is
+/// whole. A terminal that has never heard of the mode ignores the request.
+///
+/// The cursor is hidden for that terminal's sake: it follows the painting
+/// about, so one left showing turns up wherever a piece happened to end.
+/// `cursor_shown` is whether there is one to hide, and
+/// [`queue_frame_close`] puts it back.
+fn queue_frame_open<W: std::io::Write>(out: &mut W, cursor_shown: bool) -> std::io::Result<()> {
+    crossterm::queue!(out, crossterm::terminal::BeginSynchronizedUpdate)?;
+    if cursor_shown {
+        crossterm::queue!(out, crossterm::cursor::Hide)?;
+    }
+
+    Ok(())
+}
+
+/// Close a frame opened by [`queue_frame_open`]: put the cursor where the
+/// frame wants it and let the terminal draw.
+fn queue_frame_close<W: std::io::Write>(
+    out: &mut W,
+    cursor: Option<CursorPlacement>,
+) -> std::io::Result<()> {
+    queue_cursor(out, cursor)?;
+    crossterm::queue!(out, crossterm::terminal::EndSynchronizedUpdate)
+}
+
 /// One terminal watching the session.
 ///
 /// Each client keeps its own `front` surface and `DiffRenderer`: a diff frame
@@ -2730,6 +2764,11 @@ impl App {
 
         for client in &mut self.clients {
             client.buf.clear();
+            // A terminal that has only just started watching is showing its
+            // own cursor, wherever it left it.
+            let cursor_shown = client.cursor.is_some() || client.needs_full_repaint;
+            queue_frame_open(&mut client.buf, cursor_shown)?;
+            let opened = client.buf.len();
 
             if client.needs_full_repaint {
                 queue_screen_reset(&mut client.buf)?;
@@ -2742,10 +2781,17 @@ impl App {
             // Painting moves the cursor, so any frame that painted has to put
             // it back. A frame that painted nothing only needs it when the
             // placement itself changed — otherwise this would send every
-            // client a frame on every tick.
-            if !client.buf.is_empty() || client.cursor != cursor {
-                queue_cursor(&mut client.buf, cursor)?;
+            // client a frame on every tick — and then it is the whole of
+            // what is sent: there is nothing for a terminal to draw half of.
+            if client.buf.len() > opened {
+                queue_frame_close(&mut client.buf, cursor)?;
                 client.cursor = cursor;
+            } else {
+                client.buf.clear();
+                if client.cursor != cursor {
+                    queue_cursor(&mut client.buf, cursor)?;
+                    client.cursor = cursor;
+                }
             }
 
             if !client.buf.is_empty() {
@@ -4749,6 +4795,10 @@ impl App {
 
         let local = self.sink.is_attached();
         if local {
+            queue_frame_open(
+                &mut self.sink,
+                self.cursor.is_some() || self.needs_full_repaint,
+            )?;
             if self.needs_full_repaint {
                 queue_screen_reset(&mut self.sink)?;
                 self.diff.repaint(&self.back, &mut self.sink)?;
@@ -4757,7 +4807,7 @@ impl App {
             }
             // After the diff, always: it left the cursor at the end of the
             // last run it painted.
-            queue_cursor(&mut self.sink, cursor)?;
+            queue_frame_close(&mut self.sink, cursor)?;
             self.sink.flush()?;
         }
         self.cursor = cursor;
@@ -7937,6 +7987,92 @@ mod tests {
 
     const HOLD: &[u8] = b"\x1b[?2026h";
     const RELEASE: &[u8] = b"\x1b[?2026l";
+
+    fn count(frame: &[u8], sequence: &[u8]) -> usize {
+        frame
+            .windows(sequence.len())
+            .filter(|window| *window == sequence)
+            .count()
+    }
+
+    /// A frame reaches its terminal in pieces, and a terminal that draws
+    /// between two of them shows half of it. So every frame that paints asks
+    /// the terminal to hold until it is whole, and takes the cursor off the
+    /// screen for the terminals that do not know how to.
+    #[tokio::test]
+    async fn a_frame_that_paints_is_held_whole_with_the_cursor_out_of_the_way() {
+        let (mut app, mut frames) = settled_app().await;
+        while frames.try_recv().is_ok() {}
+
+        app.pane_mut(PaneId(1)).expect("the pane exists").process(b"typed");
+        app.dirty = true;
+        app.tick(Duration::from_millis(16)).await.expect("a frame renders");
+        let frame = next_frame(&mut frames);
+
+        assert!(frame.starts_with(b"\x1b[?2026h\x1b[?25l"), "{frame:?}");
+        assert!(frame.ends_with(b"\x1b[?25h\x1b[?2026l"), "{frame:?}");
+        assert_eq!((count(&frame, HOLD), count(&frame, RELEASE)), (1, 1));
+        assert!(String::from_utf8_lossy(&frame).contains("typed"));
+    }
+
+    /// The first frame a terminal is sent is the largest it will ever get,
+    /// and the terminal's own cursor is still showing when it arrives.
+    #[tokio::test]
+    async fn a_full_repaint_is_held_whole_too() {
+        let (backend, _handle) = mock_backend(PaneId(2));
+        let mut app = App::with_backend_for_test(backend, 80, 24, PaneId(1));
+        app.sink = OutputSink::Null;
+        let (client, mut frames) = client_channel();
+        app.attach_client(1, 80, 24, true, false, client).await;
+
+        app.tick(Duration::from_millis(16)).await.expect("a frame renders");
+        let frame = next_frame(&mut frames);
+
+        assert!(frame.starts_with(b"\x1b[?2026h\x1b[?25l"), "{frame:?}");
+        assert!(frame.ends_with(b"\x1b[?2026l"), "{frame:?}");
+    }
+
+    /// A cursor that moved and nothing else is one short sequence. There is
+    /// nothing to draw half of, and nothing to hide it from.
+    #[tokio::test]
+    async fn a_frame_that_only_moves_the_cursor_is_only_the_move() {
+        let (mut app, mut frames) = settled_app().await;
+        while frames.try_recv().is_ok() {}
+
+        app.pane_mut(PaneId(1)).expect("the pane exists").process(b"\x1b[5;9H");
+        app.dirty = true;
+        app.tick(Duration::from_millis(16)).await.expect("a frame renders");
+
+        assert_eq!(next_frame(&mut frames), b"\x1b[6;10H\x1b[?25h");
+    }
+
+    /// Moving a pane is the most a frame ever changes: two panes' worth of
+    /// cells, every frame, for as long as they are sliding. It is where a
+    /// frame drawn in halves was seen.
+    #[tokio::test]
+    async fn every_frame_of_a_pane_swap_is_held_whole() {
+        let (mut app, mut frames) = settled_app().await;
+        app.execute(command("split-window -h"))
+            .await
+            .expect("the split opens");
+        while app.is_animating() {
+            app.tick(Duration::from_millis(16)).await.expect("a frame renders");
+        }
+        while frames.try_recv().is_ok() {}
+
+        app.execute(command("move-left")).await.expect("the panes swap");
+        let mut swapping = 0;
+        while app.is_animating() {
+            app.tick(Duration::from_millis(16)).await.expect("a frame renders");
+            // The tick that finds the panes arrived has nothing left to move.
+            while let Ok(ServerToClient::Frame(frame)) = frames.try_recv() {
+                assert!(frame.starts_with(HOLD) && frame.ends_with(RELEASE), "{frame:?}");
+                assert_eq!((count(&frame, HOLD), count(&frame, RELEASE)), (1, 1));
+                swapping += 1;
+            }
+        }
+        assert!(swapping > 3, "the swap is animated: {swapping} frames");
+    }
 
     /// A program in a pane may hold its screen while it paints, as a weave
     /// inside this one does. What it has half drawn is not composed, so it
