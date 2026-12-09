@@ -13,3 +13,6 @@ target/
 # Raw screen recordings; assets/demo.mp4 is the trimmed version that ships
 *.mp4
 !assets/demo.mp4
+
+# Left behind by the Python harnesses under benches/
+__pycache__/
