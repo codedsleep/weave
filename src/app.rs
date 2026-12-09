@@ -4585,8 +4585,9 @@ impl App {
     /// indicator says without marking anything dirty.
     ///
     /// Otherwise the few things that come due by the clock alone: a status
-    /// message's time running out, the agent poll, and an agent's activity
-    /// window closing, which no event announces.
+    /// message's time running out, the agent poll, an agent's activity
+    /// window closing, which no event announces, and a pane's program having
+    /// held its screen for as long as it is allowed.
     ///
     /// Never sooner than a frame after the last tick, whatever is due, so the
     /// frame rate stays a ceiling: a flood of output cannot buy more redraws
@@ -4605,7 +4606,11 @@ impl App {
             quiet.map_or(poll, |quiet| quiet.min(poll))
         });
 
-        [message, agents]
+        // A program holding its pane's screen, which no event will end if
+        // the program has died.
+        let holds = self.panes.iter().filter_map(Pane::hold_deadline).min();
+
+        [message, agents, holds]
             .into_iter()
             .flatten()
             .min()
@@ -4653,10 +4658,25 @@ impl App {
     async fn tick(&mut self, dt: Duration) -> anyhow::Result<()> {
         self.last_tick_dt = dt;
         self.unsettled = false;
-        self.expire_message(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        self.expire_message(now);
+        self.end_overdue_holds(now);
         self.advance_animations(dt).await?;
         self.tick_agents().await;
         self.render()
+    }
+
+    /// Give a pane back its screen when its program has held it too long.
+    ///
+    /// A program asks for a hold while it redraws and lets go when it is
+    /// done. One that dies in between, or never lets go, would otherwise
+    /// leave its pane showing the frame before for good.
+    fn end_overdue_holds(&mut self, now: std::time::Instant) {
+        for pane in &mut self.panes {
+            if pane.end_overdue_hold(now) {
+                self.dirty = true;
+            }
+        }
     }
 
     /// Compose and flush a frame if anything changed since the last one.
@@ -7913,6 +7933,64 @@ mod tests {
         assert_eq!((record.width, record.height), (80, 24));
         assert_eq!(record.get(1, 1).expect("cell exists").ch, 'f');
         assert_eq!(record.get(1, 2).expect("cell exists").ch, 't');
+    }
+
+    const HOLD: &[u8] = b"\x1b[?2026h";
+    const RELEASE: &[u8] = b"\x1b[?2026l";
+
+    /// A program in a pane may hold its screen while it paints, as a weave
+    /// inside this one does. What it has half drawn is not composed, so it
+    /// never reaches the terminal, cursor included.
+    #[tokio::test]
+    async fn a_pane_holding_its_screen_sends_nothing_until_it_lets_go() {
+        let (mut app, mut frames) = settled_app().await;
+        let mut write_and_render = async |bytes: &[u8]| {
+            app.pane_mut(PaneId(1)).expect("the pane exists").process(bytes);
+            app.dirty = true;
+            app.tick(Duration::from_millis(16)).await.expect("a tick runs");
+        };
+        write_and_render(b"first").await;
+        while frames.try_recv().is_ok() {}
+
+        write_and_render(HOLD).await;
+        write_and_render(b"\x1b[2J\x1b[3;1Hsec").await;
+        assert!(frames.try_recv().is_err(), "half a frame was sent on");
+
+        write_and_render(b"ond").await;
+        write_and_render(RELEASE).await;
+        let frame = String::from_utf8_lossy(&next_frame(&mut frames)).into_owned();
+        assert!(frame.contains("second"), "{frame:?}");
+    }
+
+    /// A program that dies holding its screen is not heard from again, so
+    /// nothing would ever draw what it left. The loop has to be up for it.
+    #[tokio::test]
+    async fn a_hold_that_runs_out_wakes_the_loop_and_shows_the_pane() {
+        let (mut app, mut frames) = settled_app().await;
+        app.execute(command("set-option -g agent-status off"))
+            .await
+            .expect("the option sets");
+        let now = std::time::Instant::now();
+        app.tick_at(now).await.expect("a frame renders");
+        while frames.try_recv().is_ok() {}
+        assert_eq!(app.next_wake(now), None);
+
+        let pane = app.pane_mut(PaneId(1)).expect("the pane exists");
+        pane.process(b"\x1b[?2026hleft behind");
+        let deadline = pane.hold_deadline().expect("the pane is held");
+        app.dirty = true;
+        app.tick_at(now).await.expect("a tick runs");
+        assert!(frames.try_recv().is_err(), "held, so nothing to show");
+
+        assert_eq!(app.next_wake(now), Some(deadline));
+
+        // `tick` reads the clock itself, and the clock has not got there.
+        app.end_overdue_holds(deadline);
+        assert!(app.dirty);
+        app.tick_at(deadline).await.expect("a frame renders");
+        let frame = String::from_utf8_lossy(&next_frame(&mut frames)).into_owned();
+        assert!(frame.contains("left") && frame.contains("behind"), "{frame:?}");
+        assert_eq!(app.next_wake(deadline), None, "and it is not waited for again");
     }
 
     /// With a second client watching, neither record may be the frame itself:

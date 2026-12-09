@@ -4,7 +4,8 @@
 //! since it was last drawn. The emulator does the terminal's work — parsing
 //! output, keeping the screen, answering queries, tracking the keyboard
 //! protocol — and keeps a copy of its grid in weave's own cells, refreshed by
-//! the first read after a write. So everything here that reads the screen
+//! the first read after a write that the program is not holding the screen
+//! through. So everything here that reads the screen
 //! takes `&self`, and a frame costs one pass over the rows that changed
 //! however many times the pane was written in between. See
 //! [`crate::term::emulator`] for why, and for which requests a pane answers.
@@ -95,6 +96,21 @@ impl Pane {
     /// `None` when the program hid it.
     pub fn cursor(&self) -> Option<CursorPos> {
         self.emulator.cursor()
+    }
+
+    /// When this pane's program will have held its screen for too long, if
+    /// it is holding it. See [`crate::term::emulator`] on holds.
+    pub fn hold_deadline(&self) -> Option<std::time::Instant> {
+        self.emulator.hold_deadline()
+    }
+
+    /// Take the screen back from a program that has held it too long,
+    /// returning whether it had.
+    pub fn end_overdue_hold(&mut self, now: std::time::Instant) -> bool {
+        let ended = self.emulator.end_overdue_hold(now);
+        self.dirty |= ended;
+
+        ended
     }
 
     /// One cell of the visible grid.

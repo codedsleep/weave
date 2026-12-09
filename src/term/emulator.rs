@@ -22,8 +22,8 @@
 //! pass over the rows that changed, and a pane nobody is looking at costs
 //! none. That puts the copy behind a `RefCell`, so that a reader holding
 //! `&self` can refresh it. A pane already belongs to one thread, so nothing
-//! is given up for it, and [`Emulator::mirror`] is the only place that
-//! borrows it mutably.
+//! is given up for it, and `Screen::catch_up` is the only place that borrows
+//! it mutably.
 //!
 //! # Reading a cell once
 //!
@@ -49,11 +49,38 @@
 //! by a scroll, or marked changed without having changed — it is copied from
 //! where it was, or left where it is, without a cell of it being looked at.
 //!
+//! # Holds
+//!
+//! A program that redraws its screen in several writes can ask its terminal
+//! to keep showing the last finished frame until it is done: synchronized
+//! output, DEC private mode 2026. weave is such a program itself, and a weave
+//! running in a pane of another one, on the far side of an SSH connection,
+//! has every frame it paints arrive a packet at a time. Drawn as it stood
+//! between two packets, the pane shows the top of one frame over the bottom
+//! of the last, with the cursor parked wherever the painting had got to.
+//!
+//! So the mirror is not refreshed while a hold is on, and the cursor is
+//! reported where it was when the hold began. What the mirror holds through a
+//! hold has to be the screen as it was at the moment the hold began, and that
+//! moment is in the middle of a write: the end of one frame and the start of
+//! the next arrive together more often than not. libghostty calls back at
+//! exactly that point, and the mirror is brought up to date from inside the
+//! callback, which is why it lives where the callback can reach it. Checking
+//! the mode before each draw instead would show nothing at all of a program
+//! that ends one hold and begins the next between two draws, which is every
+//! program that animates.
+//!
+//! The terminal has no clock, so a hold ends when the program ends it, when
+//! the grid is resized, or when [`Emulator::end_overdue_hold`] is called
+//! after [`HOLD_LIMIT`]: a program that dies holding must not take its pane's
+//! screen with it.
+//!
 //! # Effects
 //!
-//! libghostty calls back for anything a program asks of its terminal. Three
+//! libghostty calls back for anything a program asks of its terminal. Four
 //! are registered: writing a reply to the PTY, saying what kind of terminal
-//! this is, and saying what it is called. Every other request — the bell, the
+//! this is, saying what it is called, and holding the screen. Every other
+//! request — the bell, the
 //! clipboard, window size, the colour scheme — is left without a handler,
 //! which libghostty treats as the request being ignored. Silence is how a
 //! terminal says "unsupported", and weave forwards none of those to the
@@ -71,14 +98,17 @@
 //! [`crate::term::pane`].
 
 use std::cell::{Cell as Flag, Ref, RefCell};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use crossterm::style::Color;
 use libghostty_vt::color::{PaletteIndex, Rgb};
 use libghostty_vt::effect::{
     ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType, OnDeviceAttributes,
-    OnPtyWrite, OnXtversion, PrimaryDeviceAttributes, SecondaryDeviceAttributes,
+    OnPtyWrite, OnRenderHold, OnXtversion, PrimaryDeviceAttributes, SecondaryDeviceAttributes,
     TertiaryDeviceAttributes,
 };
+use libghostty_vt::mode::Mode;
 use libghostty_vt::render::{CellIterator, Dirty, RowIteration, RowIterator};
 use libghostty_vt::screen::{cell, Cell as RawCell, CellContentTag, CellWide};
 use libghostty_vt::style::{Id as StyleId, Style, StyleColor, Underline};
@@ -127,13 +157,93 @@ const IDENTITY: DeviceAttributes = DeviceAttributes {
 /// What weave calls itself when a program asks its terminal's name.
 const NAME: &str = concat!("weave ", env!("CARGO_PKG_VERSION"));
 
+/// How long a program may hold its pane's screen before the hold is ended
+/// for it.
+///
+/// A second is what Ghostty allows, and is a long time for a frame: nothing
+/// that is still drawing takes it, and a program that died holding has its
+/// pane back before anyone has wondered where it went.
+pub const HOLD_LIMIT: Duration = Duration::from_secs(1);
+
 /// The state libghostty's callbacks write into.
 ///
 /// It lives inside the terminal, which hands it back between writes.
-#[derive(Default)]
 struct Effects {
     /// Bytes owed to the PTY, in the order the program asked for them.
     replies: Vec<u8>,
+    /// The pane's screen as weave holds it, shared with the [`Emulator`].
+    screen: Rc<Screen>,
+}
+
+/// What weave holds of a pane's screen, and whether it may be brought up to
+/// date.
+///
+/// Shared between the [`Emulator`], which reads it, and the terminal's
+/// [`Effects`], because a hold begins in the middle of a write and the screen
+/// has to be read at that moment. See the module documentation.
+struct Screen {
+    mirror: RefCell<Mirror>,
+    /// Whether the terminal has changed since the mirror last read it.
+    stale: Flag<bool>,
+    /// Whether a failed refresh has been reported, so a pane that cannot be
+    /// read says so once rather than on every frame.
+    faulted: Flag<bool>,
+    /// The hold the program has on the screen, if it has one.
+    hold: Flag<Option<Hold>>,
+}
+
+/// A program's hold on its screen.
+#[derive(Clone, Copy)]
+struct Hold {
+    since: Instant,
+    /// Where the cursor was when the hold began, `None` if it was hidden.
+    /// A frame is painted by moving the cursor about, so where it is during
+    /// a hold says only how far the painting has got.
+    cursor: Option<CursorPos>,
+}
+
+impl Screen {
+    /// Bring the mirror up to date with `terminal`, if anything was written
+    /// since it was last read.
+    ///
+    /// Never panics, because one caller is a callback out of C: a mirror
+    /// somebody is in the middle of reading is left as it is.
+    fn catch_up(&self, terminal: &Terminal<'_>) {
+        if !self.stale.get() {
+            return;
+        }
+        let Ok(mut mirror) = self.mirror.try_borrow_mut() else {
+            return;
+        };
+
+        match mirror.refresh(terminal) {
+            Ok(()) => {
+                self.stale.set(false);
+                self.faulted.set(false);
+            }
+            // The mirror keeps whatever it last read, and stays marked
+            // stale so the next read tries again. A pane that cannot be
+            // refreshed is drawn as it was, which is better than not at
+            // all.
+            Err(error) if !self.faulted.get() => {
+                self.faulted.set(true);
+                tracing::error!(%error, "could not read the terminal's screen");
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// The cursor as the terminal has it this instant.
+fn cursor_of(terminal: &Terminal<'_>) -> Option<CursorPos> {
+    if !terminal.is_cursor_visible().ok()? {
+        return None;
+    }
+
+    Some(CursorPos {
+        col: terminal.cursor_x().ok()?,
+        row: terminal.cursor_y().ok()?,
+    })
 }
 
 impl OnPtyWrite for Effects {
@@ -154,17 +264,35 @@ impl OnXtversion for Effects {
     }
 }
 
+impl OnRenderHold for Effects {
+    /// Called from inside a write, at the byte that begins or ends a hold.
+    ///
+    /// This runs in a callback out of C, where a panic takes the process
+    /// down, so nothing here can fail loudly.
+    fn on_render_hold(&mut self, terminal: &Terminal<'_>, held: bool) {
+        if held {
+            // Nothing after this point in the write has been parsed yet, so
+            // the terminal holds exactly the frame the program wants left
+            // up.
+            self.screen.catch_up(terminal);
+            self.screen.hold.set(Some(Hold {
+                since: Instant::now(),
+                cursor: cursor_of(terminal),
+            }));
+        } else {
+            self.screen.hold.set(None);
+            // Whatever was drawn under the hold can be read now.
+            self.screen.stale.set(true);
+        }
+    }
+}
+
 pub struct Emulator {
     terminal: Terminal<'static>,
     /// The grid's size, kept here so that asking for it reads nothing.
     cols: u16,
     rows: u16,
-    mirror: RefCell<Mirror>,
-    /// Whether the terminal has changed since the mirror last read it.
-    stale: Flag<bool>,
-    /// Whether a failed refresh has been reported, so a pane that cannot be
-    /// read says so once rather than on every frame.
-    faulted: Flag<bool>,
+    screen: Rc<Screen>,
 }
 
 /// weave's copy of a terminal's visible screen. See the module documentation.
@@ -214,16 +342,7 @@ impl Emulator {
             // an image.
             .set_kitty_image_storage_limit(Some(0))?;
 
-        terminal
-            .register_effects(Effects::default())?
-            .with_on_pty_write()?
-            .with_on_device_attributes()?
-            .with_on_xtversion()?;
-
-        Ok(Self {
-            terminal,
-            cols,
-            rows,
+        let screen = Rc::new(Screen {
             mirror: RefCell::new(Mirror {
                 render: RenderState::new()?,
                 rows: RowIterator::new()?,
@@ -243,6 +362,24 @@ impl Emulator {
             }),
             stale: Flag::new(true),
             faulted: Flag::new(false),
+            hold: Flag::new(None),
+        });
+
+        terminal
+            .register_effects(Effects {
+                replies: Vec::new(),
+                screen: Rc::clone(&screen),
+            })?
+            .with_on_pty_write()?
+            .with_on_device_attributes()?
+            .with_on_xtversion()?
+            .with_on_render_hold()?;
+
+        Ok(Self {
+            terminal,
+            cols,
+            rows,
+            screen,
         })
     }
 
@@ -253,8 +390,12 @@ impl Emulator {
     /// to the PTY. They are in the order the queries appeared in the stream,
     /// each answered against the screen as it was at that point.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        // Before the write as well as after: a hold that begins part way
+        // through it reads the screen there and then, and has to know that
+        // what came before it in the same write has not been read.
+        self.screen.stale.set(true);
         self.terminal.vt_write(bytes);
-        self.stale.set(true);
+        self.screen.stale.set(true);
 
         self.terminal
             .effect_handler_mut::<Effects>()
@@ -279,7 +420,7 @@ impl Emulator {
             self.cols = cols;
             self.rows = rows;
         }
-        self.stale.set(true);
+        self.screen.stale.set(true);
     }
 
     /// The grid's `(cols, rows)`.
@@ -288,15 +429,40 @@ impl Emulator {
     }
 
     /// The cursor, or `None` while the program has it hidden.
+    ///
+    /// Through a hold it is where the hold found it, like the rest of the
+    /// screen.
     pub fn cursor(&self) -> Option<CursorPos> {
-        if !self.terminal.is_cursor_visible().ok()? {
-            return None;
+        match self.screen.hold.get() {
+            Some(hold) => hold.cursor,
+            None => cursor_of(&self.terminal),
+        }
+    }
+
+    /// When the program's hold on the screen will have lasted too long, if
+    /// it has one.
+    pub fn hold_deadline(&self) -> Option<Instant> {
+        self.screen.hold.get().map(|hold| hold.since + HOLD_LIMIT)
+    }
+
+    /// End a hold that has outlasted [`HOLD_LIMIT`], returning whether there
+    /// was one to end.
+    ///
+    /// The mode is turned off as well as the hold forgotten. Left on, the
+    /// program's next request for a hold would be a request for one it
+    /// already has, and would not be heard.
+    pub fn end_overdue_hold(&mut self, now: Instant) -> bool {
+        if self.hold_deadline().is_none_or(|deadline| now < deadline) {
+            return false;
         }
 
-        Some(CursorPos {
-            col: self.terminal.cursor_x().ok()?,
-            row: self.terminal.cursor_y().ok()?,
-        })
+        if let Err(error) = self.terminal.set_mode(Mode::SYNC_OUTPUT, false) {
+            tracing::error!(%error, "could not end a hold on the terminal's screen");
+        }
+        self.screen.hold.set(None);
+        self.screen.stale.set(true);
+
+        true
     }
 
     /// The window title the program set, empty if it has not set one.
@@ -317,30 +483,16 @@ impl Emulator {
     }
 
     /// The visible screen, brought up to date if anything was written since
-    /// it was last read.
+    /// it was last read, unless the program is holding it.
     ///
     /// Hold what this returns only for as long as the read takes. It is a
     /// `RefCell` borrow, and the next refresh needs the cell to itself.
     pub fn mirror(&self) -> Ref<'_, Mirror> {
-        if self.stale.get() {
-            match self.mirror.borrow_mut().refresh(&self.terminal) {
-                Ok(()) => {
-                    self.stale.set(false);
-                    self.faulted.set(false);
-                }
-                // The mirror keeps whatever it last read, and stays marked
-                // stale so the next read tries again. A pane that cannot be
-                // refreshed is drawn as it was, which is better than not at
-                // all.
-                Err(error) if !self.faulted.get() => {
-                    self.faulted.set(true);
-                    tracing::error!(%error, "could not read the terminal's screen");
-                }
-                Err(_) => {}
-            }
+        if self.screen.hold.get().is_none() {
+            self.screen.catch_up(&self.terminal);
         }
 
-        self.mirror.borrow()
+        self.screen.mirror.borrow()
     }
 
     /// How many rows of history the terminal is holding.
@@ -352,14 +504,14 @@ impl Emulator {
     /// How many times the mirror has read the terminal, without causing one.
     #[cfg(test)]
     fn refreshes(&self) -> usize {
-        self.mirror.borrow().refreshes
+        self.screen.mirror.borrow().refreshes
     }
 
     /// How many cells the library has been asked about, without causing a
     /// refresh.
     #[cfg(test)]
     fn cells_asked(&self) -> usize {
-        self.mirror.borrow().held.cells_asked
+        self.screen.mirror.borrow().held.cells_asked
     }
 }
 
@@ -375,7 +527,7 @@ impl Mirror {
     }
 
     /// Read what has changed in `terminal` since the last call.
-    fn refresh(&mut self, terminal: &Terminal<'static>) -> Result<(), Error> {
+    fn refresh(&mut self, terminal: &Terminal<'_>) -> Result<(), Error> {
         #[cfg(test)]
         {
             self.refreshes += 1;
@@ -911,7 +1063,9 @@ mod tests {
     use crossterm::style::Color;
     use proptest::prelude::*;
 
-    use super::{CursorPos, Emulator};
+    use std::time::Instant;
+
+    use super::{CursorPos, Emulator, HOLD_LIMIT};
     use crate::term::cell::{Cell, CellAttrs};
     use crate::term::surface::char_width;
 
@@ -951,6 +1105,184 @@ mod tests {
                     if followed { "" } else { "not " },
                 );
             }
+        }
+    }
+
+    const HOLD: &[u8] = b"\x1b[?2026h";
+    const RELEASE: &[u8] = b"\x1b[?2026l";
+
+    /// The reason holds exist. A frame arrives in pieces, and what is read
+    /// between two of them is the frame before, cursor and all.
+    #[test]
+    fn a_held_screen_shows_the_frame_before_until_it_is_released() {
+        let mut emulator = emulator(20, 3);
+        emulator.feed(b"first\x1b[2;3H");
+        assert_eq!(line(&emulator, 0), "first");
+
+        emulator.feed(HOLD);
+        emulator.feed(b"\x1b[H\x1b[2Jsec");
+        assert_eq!(line(&emulator, 0), "first", "half a frame is not shown");
+        assert_eq!(
+            emulator.cursor(),
+            Some(CursorPos { col: 2, row: 1 }),
+            "nor is how far the painting has got"
+        );
+
+        emulator.feed(b"ond\x1b[3;1H");
+        assert_eq!(line(&emulator, 0), "first");
+
+        emulator.feed(RELEASE);
+        assert_eq!(line(&emulator, 0), "second");
+        assert_eq!(emulator.cursor(), Some(CursorPos { col: 0, row: 2 }));
+    }
+
+    /// A hold begins in the middle of a write, and what came before it in
+    /// that write is part of the frame to leave up. Nothing had read it yet.
+    #[test]
+    fn a_hold_keeps_what_was_written_ahead_of_it_in_the_same_write() {
+        let mut emulator = emulator(20, 3);
+
+        emulator.feed(b"shown\x1b[?25l\x1b[?2026h\x1b[2J\x1b[Hhidden\x1b[?25h");
+
+        assert_eq!(line(&emulator, 0), "shown");
+        assert_eq!(emulator.cursor(), None, "hidden before the hold began");
+    }
+
+    /// One frame ends and the next begins in the same packet more often than
+    /// not, so a reader never finds the screen unheld. Each finished frame
+    /// still has to be the one on show, or a program that animates looks
+    /// frozen until it stops.
+    #[test]
+    fn frames_held_back_to_back_are_each_shown_when_finished() {
+        let mut emulator = emulator(20, 3);
+
+        emulator.feed(b"\x1b[?2026h\x1b[Hone  \x1b[?2026l\x1b[?2026h\x1b[Htw");
+        assert_eq!(line(&emulator, 0), "one");
+
+        emulator.feed(b"o  \x1b[?2026l\x1b[?2026h\x1b[Hthr");
+        assert_eq!(line(&emulator, 0), "two");
+
+        emulator.feed(b"ee\x1b[?2026l");
+        assert_eq!(line(&emulator, 0), "three");
+    }
+
+    /// The screen is read when a hold begins whether or not anybody has
+    /// looked at it since, and not at all while the hold lasts.
+    #[test]
+    fn a_hold_reads_the_screen_once_however_often_it_is_looked_at() {
+        let mut emulator = emulator(20, 3);
+        emulator.feed(b"first");
+
+        emulator.feed(HOLD);
+        let read = emulator.refreshes();
+        for piece in [&b"\x1b[H"[..], b"sec", b"ond"] {
+            emulator.feed(piece);
+            let _ = line(&emulator, 0);
+        }
+
+        assert_eq!(emulator.refreshes(), read);
+    }
+
+    /// A program that dies holding the screen, or never lets go of it, would
+    /// otherwise freeze its pane on the frame before for good.
+    #[test]
+    fn a_hold_that_outlasts_its_limit_is_ended_for_the_program() {
+        let mut emulator = emulator(20, 3);
+        emulator.feed(b"first");
+        assert_eq!(emulator.hold_deadline(), None);
+
+        emulator.feed(HOLD);
+        let begun = Instant::now();
+        emulator.feed(b"\x1b[Hsecond");
+        let deadline = emulator.hold_deadline().expect("a hold has a deadline");
+        assert!(deadline <= begun + HOLD_LIMIT);
+
+        assert!(!emulator.end_overdue_hold(begun), "it has only just begun");
+        assert_eq!(line(&emulator, 0), "first");
+
+        assert!(emulator.end_overdue_hold(deadline));
+        assert_eq!(line(&emulator, 0), "second");
+        assert_eq!(emulator.hold_deadline(), None);
+        assert!(!emulator.end_overdue_hold(deadline), "there is none to end");
+    }
+
+    /// Ending a hold for a program must leave it able to ask for another:
+    /// asking for one it still has is not heard.
+    #[test]
+    fn a_program_can_hold_again_after_a_hold_was_ended_for_it() {
+        let mut emulator = emulator(20, 3);
+        emulator.feed(HOLD);
+        let deadline = emulator.hold_deadline().expect("a hold has a deadline");
+        assert!(emulator.end_overdue_hold(deadline));
+        emulator.feed(b"second");
+
+        emulator.feed(HOLD);
+        emulator.feed(b"\x1b[Hthird ");
+
+        assert!(emulator.hold_deadline().is_some());
+        assert_eq!(line(&emulator, 0), "second");
+    }
+
+    /// Asking again during a hold changes nothing, the deadline least of
+    /// all: a program cannot keep the screen by asking for it repeatedly.
+    #[test]
+    fn asking_again_during_a_hold_does_not_move_its_deadline() {
+        let mut emulator = emulator(20, 3);
+        emulator.feed(HOLD);
+        let deadline = emulator.hold_deadline();
+
+        emulator.feed(HOLD);
+
+        assert_eq!(emulator.hold_deadline(), deadline);
+    }
+
+    /// The frame being held was drawn for a grid that is no longer there.
+    #[test]
+    fn a_resize_ends_a_hold() {
+        let mut emulator = emulator(20, 3);
+        emulator.feed(b"first");
+        emulator.feed(HOLD);
+        emulator.feed(b"\x1b[Hsecond");
+
+        emulator.resize(30, 4);
+
+        assert_eq!(emulator.hold_deadline(), None);
+        assert_eq!(line(&emulator, 0), "second");
+    }
+
+    proptest! {
+        /// However a stream of held frames is cut into writes, every read
+        /// between two writes finds a whole frame: the one before the hold
+        /// that is on, or the last one finished.
+        #[test]
+        fn a_reader_never_finds_part_of_a_held_frame(
+            cuts in proptest::collection::vec(1_usize..40, 1..60),
+        ) {
+            let mut stream = Vec::new();
+            for frame in 0..8_u8 {
+                let letter = char::from(b'a' + frame);
+                stream.extend_from_slice(HOLD);
+                for row in 1..=3 {
+                    stream.extend_from_slice(format!("\x1b[{row};1H{}", letter.to_string().repeat(6)).as_bytes());
+                }
+                stream.extend_from_slice(RELEASE);
+            }
+
+            let mut emulator = emulator(6, 3);
+            let mut rest = stream.as_slice();
+            let mut cuts = cuts.into_iter().cycle();
+            while !rest.is_empty() {
+                let (piece, after) = rest.split_at(cuts.next().unwrap_or(1).min(rest.len()));
+                emulator.feed(piece);
+                rest = after;
+
+                let rows: Vec<String> = (0..3).map(|row| line(&emulator, row)).collect();
+                prop_assert!(
+                    rows.iter().all(|row| *row == rows[0]),
+                    "a torn frame: {rows:?}"
+                );
+            }
+            prop_assert_eq!(line(&emulator, 0), "hhhhhh");
         }
     }
 
