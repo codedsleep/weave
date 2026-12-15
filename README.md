@@ -269,20 +269,24 @@ cargo bench                    # criterion benches for the diff and compose hot 
 cargo clippy -- -D warnings    # pedantic-clean
 ```
 
-[docs/benchmarks.md](docs/benchmarks.md) compares wv with tmux, zellij and herdr: startup, idle cost, keystroke latency and output floods. The harness that produced the numbers is in [benches/multiplexers](benches/multiplexers/README.md).
+## Benchmarks
 
-Headline numbers for v0.2.2:
+The [full results](docs/benchmarks.md) compare wv v0.2.3 with tmux 3.8, zellij 0.46.1 and herdr 0.9.5 on Linux. The [benchmark harness](benches/multiplexers/README.md) ran each with one pane and one client on 2026-12-15.
 
 | | wv | tmux | zellij | herdr |
 |---|---:|---:|---:|---:|
-| Startup | **24.8 ms** | 26.8 ms | 308 ms | 326 ms |
-| Idle CPU / memory | **0.00%** / 4.9 MB | **0.00%** / **3.9 MB** | 0.15% / 51 MB | 0.30% / 25 MB |
-| Keystroke to screen, typing (p50) | 1.04 ms | **0.68 ms** | 1.86 ms | 1.46 ms |
-| Keystroke to screen, scrolling (p50) | 1.30 ms | **0.67 ms** | 19.7 ms | 8.3 ms |
-| 64 MiB log flood | **0.11 s** | 0.92 s | 0.19 s | 0.32 s |
-| 64 MiB CJK/emoji flood | **0.19 s** | 7.78 s | 0.80 s | 0.61 s |
+| Startup | **24.0 ms** | 24.5 ms | 312.9 ms | 85.0 ms |
+| Idle CPU / memory (PSS) | **0.00%** / 6.4 MiB | **0.00%** / **3.9 MiB** | 0.20% / 50.9 MiB | 0.40% / 24.8 MiB |
+| Keystroke to screen, typing (p50) | **0.57 ms** | 0.73 ms | 1.91 ms | 1.51 ms |
+| Keystroke to screen, scrolling (p50) | **0.61 ms** | 0.79 ms | 19.47 ms | 8.41 ms |
+| 64 MiB log flood | **0.119 s** | 0.922 s | 0.201 s | 0.325 s |
+| 64 MiB coloured text flood | **0.433 s** | 2.986 s | 0.648 s | 1.293 s |
+| 64 MiB CJK/emoji flood | **0.201 s** | 7.803 s | 0.806 s | 0.615 s |
+| 3,000 full-screen redraws | **0.065 s** | 0.435 s | 0.085 s | 0.172 s |
 
-v0.2.2's flicker fix (synchronized output) costs nothing measurable: every wv number is within run-to-run noise of v0.2.1.
+Compared with the v0.2.2 run, wv's median latency fell from 1.04 to 0.57 ms when typing in place and from 1.30 to 0.61 ms when scrolling. Idle memory rose from 4.9 to 6.4 MiB.
+
+Two wv scrolling sessions timed out waiting for an echo. The [latency results](docs/benchmarks.md#keystroke-latency) use four completed sessions, including two retries.
 
 ## Acknowledgements
 
