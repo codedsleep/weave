@@ -1,7 +1,9 @@
 //! The thin client: owns the terminal, owns nothing else.
 //!
-//! It forwards input events and resizes to the session server and writes the
-//! frames it gets back straight to stdout. Every piece of session state —
+//! It forwards input events and resizes to the session server. On Linux it
+//! offers the server a separate output handle to the terminal. It still
+//! writes any frames returned over the socket straight to stdout.
+//! Every piece of session state —
 //! panes, layout, animation — lives in the server, which is what lets the
 //! client come and go.
 
@@ -19,7 +21,7 @@ use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::sync::mpsc;
 
 use super::protocol::{
-    read_frame, write_frame, write_hello, ClientToServer, ExitReason, ServerToClient,
+    read_frame, write_frame, ClientToServer, ExitReason, ServerToClient,
 };
 
 /// How long `wv` waits for a freshly spawned server to bind its socket.
@@ -81,7 +83,7 @@ pub async fn connect(path: &Path) -> anyhow::Result<UnixStream> {
 /// alternate screen across a whole run of attachments. That is what makes
 /// switching sessions seamless: this returns, the caller connects to the next
 /// socket and calls it again, and the terminal is never handed back in between.
-pub async fn run(stream: UnixStream, name: &str) -> anyhow::Result<ClientOutcome> {
+pub async fn run(mut stream: UnixStream, name: &str) -> anyhow::Result<ClientOutcome> {
     let (cols, rows) = crossterm::terminal::size().context("failed to read terminal size")?;
     let truecolor = matches!(
         std::env::var("COLORTERM").as_deref(),
@@ -91,8 +93,11 @@ pub async fn run(stream: UnixStream, name: &str) -> anyhow::Result<ClientOutcome
     // terminal, so its environment is the one that describes it.
     let nested = crate::input::nesting::over_ssh();
 
+    #[cfg(target_os = "linux")]
+    super::terminal::hello(&mut stream).await?;
+    #[cfg(not(target_os = "linux"))]
+    super::protocol::write_hello(&mut stream).await?;
     let (mut read_half, mut write_half) = stream.into_split();
-    write_hello(&mut write_half).await?;
     write_frame(
         &mut write_half,
         &ClientToServer::Attach {

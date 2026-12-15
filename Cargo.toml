@@ -68,3 +68,6 @@ harness = false
 [profile.dist]
 inherits = "release"
 lto = "thin"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["net", "fs"] }
