@@ -28,9 +28,21 @@ pub fn compose(
     back: &mut Surface,
     options: ComposeOptions,
 ) {
+    compose_with_rows(root, panes, focused, theme, timeline, back, options);
+}
+
+pub(crate) fn compose_with_rows(
+    root: Option<&Node>,
+    panes: &[Pane],
+    focused: Option<PaneId>,
+    theme: ThemeConfig,
+    timeline: &Timeline,
+    back: &mut Surface,
+    options: ComposeOptions,
+) -> Vec<crate::term::emulator::RowId> {
     let Some(root) = root else {
         back.clear();
-        return;
+        return Vec::new();
     };
 
     // A zoomed pane covers everything, so drawing the rest would only show
@@ -38,8 +50,11 @@ pub fn compose(
     let zoomed_leaf = options.zoomed.and_then(|pane| root.find_leaf(pane));
     let visible = zoomed_leaf.unwrap_or(root);
 
-    back.clear();
-    compose_node(visible, panes, back);
+    let rows = draw_full(visible, panes, back).unwrap_or_else(|| {
+        back.clear();
+        compose_node(visible, panes, back);
+        Vec::new()
+    });
     chrome::draw_borders(
         back,
         visible,
@@ -49,6 +64,13 @@ pub fn compose(
         timeline,
         options.pane_titles,
     );
+    rows
+}
+
+fn draw_full(node: &Node, panes: &[Pane], back: &mut Surface) -> Option<Vec<crate::term::emulator::RowId>> {
+    let Node::Leaf { pane, rect_current, .. } = node else { return None };
+    let rect = frect_to_screen_rect(*rect_current);
+    panes.iter().find(|p| p.id() == *pane)?.draw_full(back, rect)
 }
 
 /// Where the real terminal cursor belongs this frame, in screen cells.

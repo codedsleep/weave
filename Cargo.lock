@@ -1707,6 +1707,7 @@ dependencies = [
  "nix",
  "portable-pty",
  "proptest",
+ "rustix 1.1.4",
  "serde",
  "thiserror 2.0.18",
  "tokio",

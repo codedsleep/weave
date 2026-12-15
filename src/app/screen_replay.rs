@@ -170,6 +170,66 @@ fn feed(app: &mut App, pane: PaneId, bytes: &[u8]) {
     }
 }
 
+/// Compare several consecutive scrolls with a fresh terminal. The pane can
+/// be captured in the middle of a frame, so changes from both sides of a
+/// capture have to reach the client.
+#[tokio::test]
+async fn a_scroll_moves_only_the_pane_and_restores_the_cursor() {
+    let mut app = app(80, 24);
+    let mut client = truth_of(&mut app, 1, 80, 24).await;
+    let pane = app.pane_mut(PaneId(1)).expect("pane");
+    pane.resize(78, 21);
+    let lines = (1..=21).map(|i| format!("line {i}")).collect::<Vec<_>>();
+    pane.process(lines.join("\r\n").as_bytes());
+    tick(&mut app).await;
+    client.drain();
+
+    for text in ["new", "界", "\x1b[31mred\x1b[0m", "last"] {
+        let pane = app.pane_mut(PaneId(1)).expect("pane");
+        pane.process(format!("\r\n{text}").as_bytes());
+        let _ = pane.capture_lines();
+        pane.process(b"!");
+        tick(&mut app).await;
+        let ServerToClient::Frame(frame) = client.rx.try_recv().expect("scroll frame") else {
+            panic!("expected a frame");
+        };
+        let commands = String::from_utf8_lossy(&frame);
+        assert!(commands.starts_with("\x1b[?2026h") && commands.ends_with("\x1b[?2026l"));
+        assert!(commands.contains("\x1b[2;22r\x1b[2;1H\x1b[M\x1b[r"));
+        client.terminal.process(&frame);
+    }
+    let truth = truth_of(&mut app, 2, 80, 24).await;
+    client.drain();
+    assert_same_screen(&client, &truth, "after scrolling");
+    assert_eq!(client.terminal.cursor(), truth.terminal.cursor());
+}
+
+#[tokio::test]
+async fn closing_the_picker_restores_unchanged_pane_rows() {
+    use crate::picker::{Picker, PickerRow};
+    let mut app = app(80, 24);
+    let mut client = truth_of(&mut app, 1, 80, 24).await;
+    let pane = app.pane_mut(PaneId(1)).expect("pane");
+    pane.resize(78, 21);
+    pane.process(b"\x1b[12;36Hunderneath");
+    tick(&mut app).await;
+    client.drain();
+    let before = client.screen();
+
+    let mut picker = Picker::new(vec![PickerRow::session("test".to_owned(), 1, true, true)]);
+    picker.advance(Duration::from_secs(1));
+    app.picker = Some(picker);
+    tick(&mut app).await;
+    client.drain();
+    assert_ne!(before[12], client.screen()[12]);
+    app.picker = None;
+    tick(&mut app).await;
+    client.drain();
+    let truth = truth_of(&mut app, 2, 80, 24).await;
+    client.drain();
+    assert_same_screen(&client, &truth, "after closing the picker");
+}
+
 /// A terminal that resizes has scrambled its own contents — every terminal
 /// reflows, and none of them tells the program how. The session may still
 /// measure the same, though, when another client is the smaller one: then

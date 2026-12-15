@@ -165,7 +165,9 @@ set -g agent-minimum-run 3000
 
 ## Sessions
 
-The client owns your terminal — raw mode, alternate screen, input events — and nothing else. Everything that survives a detach lives in the session server: PTYs, per-pane terminal state, layout tree, animation timeline and the renderer. The server ships rendered frames down a unix socket.
+The client manages raw mode, the alternate screen, input and resizing. The session server keeps the panes, terminal state, layout, animations and renderer alive across detaches.
+
+On Linux the client can give the server a separate, nonblocking handle to write directly to the terminal. This saves a trip through the client for every frame. When that handle is unavailable, including on other platforms, the server sends frames over the Unix socket for the client to write.
 
 ```sh
 wv                     # start a session (auto-named weave-<uid>) and attach
@@ -241,6 +243,17 @@ wv exec --session main list-panes -F '#{pane_id} #{pane_current_path}'
 wv exec --session main capture-pane -t build.1 -p
 wv exec --session main display-message -p '#{window_name}'
 ```
+
+## Typing latency
+
+On Linux, two key presses or repeats less than 80 ms apart start a typing burst.
+While waiting for more input, the client and session server wake about once per
+millisecond. This reduces the delay of waking a sleeping CPU and can use more
+battery. The extra wake-ups stop after 80 ms without a key.
+
+To turn this off, set `export WEAVE_LOW_LATENCY=0` in your shell before starting
+wv. Each process reads its own environment, so an existing session server keeps
+its original setting when you reattach.
 
 ## Logs
 

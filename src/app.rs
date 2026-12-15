@@ -581,6 +581,7 @@ pub struct App {
     /// The indicators the status bar was last drawn with, so a frame is only
     /// forced when one of them actually changes.
     agent_indicators: Vec<chrome::AgentIndicator>,
+    status_cache: chrome::StatusCache,
     /// What each agent pane was doing at the last poll, so the moment one
     /// stops can be spotted. Only transitions ring the bell; the state itself
     /// says nothing about when it changed.
@@ -1053,6 +1054,7 @@ impl App {
             agent_screens: HashMap::new(),
             agent_screen_sizes: HashMap::new(),
             agent_indicators: Vec::new(),
+            status_cache: chrome::StatusCache::default(),
             agent_states: HashMap::new(),
             agent_working_since: HashMap::new(),
             agent_died_working: None,
@@ -2753,7 +2755,7 @@ impl App {
     }
 
     /// Send this frame to every client, each diffed against its own screen.
-    fn flush_clients(&mut self) -> anyhow::Result<()> {
+    fn flush_clients(&mut self, rows: &[crate::term::emulator::RowId]) -> anyhow::Result<()> {
         let back = &mut self.back;
         let cursor = self.cursor;
         // With one client and no screen of its own to draw, nothing else
@@ -2775,7 +2777,7 @@ impl App {
                 client.diff.repaint(back, &mut client.buf)?;
                 client.needs_full_repaint = false;
             } else {
-                client.diff.flush(&client.front, back, &mut client.buf)?;
+                client.diff.flush_pane(&mut client.front, back, rows, &mut client.buf)?;
             }
 
             // Painting moves the cursor, so any frame that painted has to put
@@ -4741,7 +4743,7 @@ impl App {
         self.queue_buf.clear();
         let root = self.workspaces[self.current_workspace].root.as_ref();
         let focused = self.workspaces[self.current_workspace].focused;
-        compositor::compose(
+        let mut rows = compositor::compose_with_rows(
             root,
             &self.panes,
             focused,
@@ -4755,16 +4757,15 @@ impl App {
         );
         if self.status_bar {
             let indicators = self.workspace_indicators();
-            let agents = self.agent_indicators.clone();
             let status_left = self.status_left();
             let left_is_notice = self.status_left_is_notice();
-            chrome::draw_status_bar(
+            self.status_cache.draw(
                 &mut self.back,
                 &chrome::StatusBar {
                     left: &status_left,
                     left_is_notice,
                     workspaces: &indicators,
-                    agents: &agents,
+                    agents: &self.agent_indicators,
                     host: hostname(),
                     now: chrono::Local::now(),
                     powerline: self.options.flag("status-powerline"),
@@ -4811,9 +4812,13 @@ impl App {
             self.sink.flush()?;
         }
         self.cursor = cursor;
-        // Before the swap below, which would hand every client the frame
-        // before this one as though it were this one.
-        self.flush_clients()?;
+        // An overlay can cover any part of a pane, even when the pane
+        // underneath it has not changed.
+        if self.picker.is_some() || self.debug.is_enabled() {
+            rows.clear();
+        }
+        // Every client needs this frame before the local swap below.
+        self.flush_clients(&rows)?;
         self.needs_full_repaint = false;
         if local {
             // One screen locally, so the buffers can be swapped rather than
@@ -5187,6 +5192,7 @@ impl App {
             agent_screens: HashMap::new(),
             agent_screen_sizes: HashMap::new(),
             agent_indicators: Vec::new(),
+            status_cache: chrome::StatusCache::default(),
             agent_states: HashMap::new(),
             agent_working_since: HashMap::new(),
             agent_died_working: None,

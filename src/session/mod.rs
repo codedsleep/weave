@@ -3,7 +3,8 @@
 //!
 //! `wv` spawns a server process holding every PTY, each pane's emulator, the
 //! layout tree and the renderer. The client attaches over a unix socket,
-//! forwards input and resizes, and writes back the rendered frames. Detaching
+//! forwards input and resizes, and offers the server a terminal to draw on.
+//! When that is unavailable, the client writes the frames itself. Detaching
 //! drops the connection while the server keeps running, which is what makes
 //! panes survive without an external multiplexer.
 
@@ -13,6 +14,9 @@ pub mod paths;
 pub mod protocol;
 pub mod server;
 pub mod sink;
+#[cfg(target_os = "linux")]
+mod terminal;
+mod typing;
 
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;

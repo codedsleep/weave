@@ -144,32 +144,48 @@ impl Drop for SocketGuard {
     }
 }
 
-async fn serve_connection(
+async fn accept_hello(
     id: u64,
-    stream: UnixStream,
-    app_tx: mpsc::Sender<SessionEvent>,
-) -> anyhow::Result<()> {
-    let (mut read_half, mut write_half) = stream.into_split();
-
+    hello: Option<ClientToServer>,
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+) -> anyhow::Result<bool> {
     // Every connection opens with a version handshake, so a client from a
     // different build fails loudly here instead of decoding frames into the
     // wrong variants further down.
-    match read_frame::<_, ClientToServer>(&mut read_half).await? {
+    match hello {
         Some(ClientToServer::Hello { protocol_version }) => {
             if let Err(error) = check_protocol_version(protocol_version) {
                 let message = format!("{error:#}");
                 tracing::warn!("rejecting client {id}: {message}");
-                let _ = write_frame(&mut write_half, &ServerToClient::Error(message)).await;
-                return Ok(());
+                let _ = write_frame(write_half, &ServerToClient::Error(message)).await;
+                return Ok(false);
             }
         }
         // A connect-and-close is how `ls`, `attach` and the server itself
         // check that a socket is live, not a misbehaving client.
         None => {
             tracing::debug!("client {id} was a liveness probe");
-            return Ok(());
+            return Ok(false);
         }
         other => bail!("client {id} sent {other:?} instead of a protocol handshake"),
+    }
+
+    Ok(true)
+}
+
+async fn serve_connection(
+    id: u64,
+    mut stream: UnixStream,
+    app_tx: mpsc::Sender<SessionEvent>,
+) -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    let (hello, tty) = super::terminal::receive_hello(&mut stream).await?;
+    #[cfg(not(target_os = "linux"))]
+    let hello = read_frame(&mut stream).await?;
+    let (mut read_half, mut write_half) = stream.into_split();
+
+    if !accept_hello(id, hello, &mut write_half).await? {
+        return Ok(());
     }
 
     let handshake: Option<ClientToServer> = read_frame(&mut read_half).await?;
@@ -240,28 +256,35 @@ async fn serve_connection(
         .await
         .context("session app stopped accepting events")?;
 
-    let writer = tokio::spawn(write_frames(write_half, frames_rx));
+    let writer = tokio::spawn(write_frames(
+        write_half,
+        frames_rx,
+        #[cfg(target_os = "linux")]
+        tty,
+    ));
 
+    let mut typing = super::typing::Typing::new();
     loop {
-        let message: Option<ClientToServer> = match read_frame(&mut read_half).await {
+        let message: Option<ClientToServer> = match typing.wait(read_frame(&mut read_half)).await {
             Ok(message) => message,
             Err(error) => {
+                writer.abort();
                 tracing::warn!("client {id} sent an undecodable frame: {error:#}");
                 break;
             }
         };
         let Some(message) = message else {
+            // A client that vanished may also have stopped draining its tty.
+            writer.abort();
             break;
         };
 
         // Detach and quit are the client's last words; forward them, then stop
         // reading so the writer can flush the server's reply and close.
         let final_message = matches!(message, ClientToServer::Detach | ClientToServer::Quit);
+        typing.observe(&message);
         let event = SessionEvent::Message { from: id, message };
-        if app_tx.send(event).await.is_err() {
-            break;
-        }
-        if final_message {
+        if app_tx.send(event).await.is_err() || final_message {
             break;
         }
     }
@@ -275,8 +298,17 @@ async fn serve_connection(
 async fn write_frames(
     mut write_half: tokio::net::unix::OwnedWriteHalf,
     mut frames: UnboundedReceiver<ServerToClient>,
+    #[cfg(target_os = "linux")] mut tty: Option<tokio::io::unix::AsyncFd<std::fs::File>>,
 ) {
     while let Some(message) = frames.recv().await {
+        #[cfg(target_os = "linux")]
+        let mut message = message;
+        #[cfg(target_os = "linux")]
+        if let ServerToClient::Frame(bytes) = &mut message {
+            if super::terminal::write_direct(&mut tty, bytes).await {
+                continue;
+            }
+        }
         let closing = matches!(
             message,
             ServerToClient::Detached | ServerToClient::Exit(_)

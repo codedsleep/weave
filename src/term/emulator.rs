@@ -311,6 +311,8 @@ pub struct Mirror {
 struct Held {
     /// One cell per column.
     grid: Surface,
+    /// Identity follows an exact row copy, including when it scrolls.
+    row_ids: Vec<RowId>,
     /// Each row as plain text, trailing blanks trimmed.
     lines: Vec<String>,
     /// What each cell of `grid` was read from, and as. See the module
@@ -349,6 +351,7 @@ impl Emulator {
                 cells: CellIterator::new()?,
                 held: Held {
                     grid: Surface::new(cols, rows),
+                    row_ids: vec![RowId::new(); usize::from(rows)],
                     lines: vec![String::new(); usize::from(rows)],
                     seen: Seen::new(cols, rows),
                     raws: Vec::new(),
@@ -521,6 +524,10 @@ impl Mirror {
         &self.held.grid
     }
 
+    pub(crate) fn row_ids(&self) -> &[RowId] {
+        &self.held.row_ids
+    }
+
     /// The visible rows as text, top to bottom.
     pub fn lines(&self) -> &[String] {
         &self.held.lines
@@ -541,6 +548,7 @@ impl Mirror {
         let resized = cols != held.grid.width || rows != held.grid.height;
         if resized {
             held.grid = Surface::new(cols, rows);
+            held.row_ids = vec![RowId::new(); usize::from(rows)];
             held.lines.clear();
             held.lines.resize(usize::from(rows), String::new());
             // Nothing read at the old size says anything about a cell at the
@@ -589,6 +597,20 @@ impl Mirror {
     }
 }
 
+/// Equal identities guarantee equal cells, even across resizes and panes.
+/// Multiple consumers can refresh the mirror between two rendered frames,
+/// so the last refresh's dirty flags alone cannot tell us what to paint.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RowId(u64);
+
+impl RowId {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 impl Held {
     /// Bring row `y` up to date with `row`, whose cells are in `self.raws`.
     ///
@@ -616,6 +638,7 @@ impl Held {
             let (above, below) = self.lines.split_at_mut(from);
             above[y].clone_from(&below[0]);
             self.seen.copy_row(from, y);
+            self.row_ids[y] = self.row_ids[from];
 
             return Ok(());
         }
@@ -626,6 +649,7 @@ impl Held {
             was: from.and_then(|from| self.seen.row(from)),
             here: self.seen.row(y),
         };
+        self.row_ids[y] = RowId::new();
         let read = read_row(
             row,
             &self.raws,
@@ -744,102 +768,76 @@ impl Reading {
     }
 }
 
-/// How much is known about a row of the mirror.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RowSeen {
-    /// Nothing: it has not been read, or reading it failed part way.
-    Unread,
-    /// Its cells, and that every one of them is drawn from its value alone.
-    Plain,
-    /// Its cells, some of which point at a style or a cluster.
-    Styled,
+/// One snapshot can describe both a row and the row it just scrolled into.
+/// Keep the two arrays together so a scroll only copies a reference.
+#[derive(Default)]
+struct RowSeen {
+    raws: Vec<RawCell>,
+    reads: Vec<Reading>,
+    plain: bool,
 }
 
-/// What each cell of the mirror's grid was read from, and as.
 struct Seen {
     width: usize,
-    rows: Vec<RowSeen>,
-    /// One per cell, or empty until a row has been read: a cell's value can
-    /// only come from the library, so there is nothing to fill it with before.
-    raws: Vec<RawCell>,
-    /// One per cell.
-    reads: Vec<Reading>,
+    rows: Vec<Option<Rc<RowSeen>>>,
 }
 
 impl Seen {
     fn new(cols: u16, rows: u16) -> Self {
-        let (width, height) = (usize::from(cols), usize::from(rows));
-
         Self {
-            width,
-            rows: vec![RowSeen::Unread; height],
-            raws: Vec::new(),
-            reads: vec![Reading::BLANK; width * height],
+            width: usize::from(cols),
+            rows: vec![None; usize::from(rows)],
         }
     }
 
-    fn span(&self, y: usize) -> std::ops::Range<usize> {
-        y * self.width..(y + 1) * self.width
-    }
-
-    /// The cells of row `y` and what they were read as, if it has been read.
     fn row(&self, y: usize) -> Option<(&[RawCell], &[Reading])> {
-        if *self.rows.get(y)? == RowSeen::Unread {
-            return None;
-        }
-
-        Some((self.raws.get(self.span(y))?, self.reads.get(self.span(y))?))
+        let row = self.rows.get(y)?.as_deref()?;
+        Some((&row.raws, &row.reads))
     }
 
-    /// Whether row `y` was last read from exactly these cells.
     fn is_row(&self, y: usize, raws: &[RawCell]) -> bool {
         self.row(y).is_some_and(|(seen, _)| seen == raws)
     }
 
-    /// Whether row `y` was last read from exactly these cells, and is drawn
-    /// from them alone.
     fn is_plain_row(&self, y: usize, raws: &[RawCell]) -> bool {
-        self.rows.get(y) == Some(&RowSeen::Plain) && self.is_row(y, raws)
+        self.rows
+            .get(y)
+            .and_then(Option::as_deref)
+            .is_some_and(|row| row.plain && row.raws == raws)
     }
 
-    /// Record what row `y` has just been read from, and as.
     fn keep(&mut self, y: usize, raws: &[RawCell], reads: &[Reading]) {
-        // A row that came back some other length is not one a later row can
-        // be held up against, so it is not kept at all.
-        self.forget(y);
-        let (Some(first), true) = (raws.first(), y < self.rows.len()) else {
+        let Some(slot) = self.rows.get_mut(y) else {
             return;
         };
         if raws.len() != self.width || reads.len() != self.width {
+            *slot = None;
             return;
         }
-        if self.raws.is_empty() {
-            self.raws.resize(self.reads.len(), *first);
-        }
 
-        let span = self.span(y);
-        self.raws[span.clone()].copy_from_slice(raws);
-        self.reads[span].copy_from_slice(reads);
-        self.rows[y] = if reads.iter().all(|read| read.is_plain()) {
-            RowSeen::Plain
+        // Reuse allocations for edits in place. A shared row still belongs
+        // to the line above, so give the new line its own storage.
+        let row = slot.get_or_insert_with(Rc::default);
+        if let Some(row) = Rc::get_mut(row) {
+            raws.clone_into(&mut row.raws);
+            reads.clone_into(&mut row.reads);
+            row.plain = reads.iter().all(|read| read.is_plain());
         } else {
-            RowSeen::Styled
-        };
+            *row = Rc::new(RowSeen {
+                raws: raws.to_vec(),
+                reads: reads.to_vec(),
+                plain: reads.iter().all(|read| read.is_plain()),
+            });
+        }
     }
 
-    /// Row `to` is now what row `from` was.
     fn copy_row(&mut self, from: usize, to: usize) {
-        let span = self.span(from);
-        let start = self.span(to).start;
-
-        self.raws.copy_within(span.clone(), start);
-        self.reads.copy_within(span, start);
-        self.rows[to] = self.rows[from];
+        self.rows[to] = self.rows[from].clone();
     }
 
     fn forget(&mut self, y: usize) {
         if let Some(row) = self.rows.get_mut(y) {
-            *row = RowSeen::Unread;
+            *row = None;
         }
     }
 

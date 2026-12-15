@@ -10,6 +10,7 @@ use crossterm::style::{
 };
 
 use crate::term::cell::{Cell, CellAttrs};
+use crate::term::emulator::RowId;
 use crate::term::surface::{self, Surface};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +56,7 @@ impl ColorMode {
 
 pub struct DiffRenderer {
     queue: Vec<u8>,
+    rows: Vec<RowId>,
     color_mode: ColorMode,
 }
 
@@ -71,6 +73,7 @@ impl DiffRenderer {
     pub const fn with_color_mode(color_mode: ColorMode) -> Self {
         Self {
             queue: Vec::new(),
+            rows: Vec::new(),
             color_mode,
         }
     }
@@ -91,7 +94,42 @@ impl DiffRenderer {
         back: &Surface,
         out: &mut W,
     ) -> io::Result<()> {
-        self.paint(Some(front), back, out)
+        self.rows.clear();
+        self.paint(Some(front), back, &[], out)
+    }
+
+    /// The interior of a full pane occupies rows `1..=rows.len()`. Move the
+    /// whole band up a line when that accounts for most of the changes.
+    /// The normal diff still checks the borders and paints the new bottom
+    /// line, the status bar, and any rows that moved and changed together.
+    pub(crate) fn flush_pane(
+        &mut self,
+        front: &mut Surface,
+        back: &Surface,
+        rows: &[RowId],
+        out: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        if rows.len() != self.rows.len() || front.width != back.width || front.height != back.height {
+            self.rows.clear();
+        }
+        let n = rows.len();
+        if n >= 4 && self.rows.len() == n {
+            let shifted = rows[..n - 1].iter().zip(self.rows.windows(2))
+                .filter(|(new, old)| **new == old[1] && **new != old[0]).count();
+            if shifted > n / 2 {
+                // Delete one line inside vertical margins. Reset SGR before
+                // deletion so the exposed row has the default background.
+                write!(out, "\x1b[0m\x1b[2;{}r\x1b[2;1H\x1b[M\x1b[r", n + 1)?;
+                let w = usize::from(back.width);
+                front.cells.copy_within(2 * w..(n + 1) * w, w);
+                front.cells[n * w..(n + 1) * w].fill(Cell::default());
+                self.rows.remove(0);
+            }
+        }
+        self.paint(Some(front), back, rows, out)?;
+        self.rows.clear();
+        self.rows.extend_from_slice(rows);
+        Ok(())
     }
 
     /// Write every cell of `back`, for a screen whose contents are unknown.
@@ -110,7 +148,8 @@ impl DiffRenderer {
     /// Returns any I/O error raised while encoding crossterm commands or
     /// writing the queued bytes to `out`.
     pub fn repaint<W: Write>(&mut self, back: &Surface, out: &mut W) -> io::Result<()> {
-        self.paint(None, back, out)
+        self.rows.clear();
+        self.paint(None, back, &[], out)
     }
 
     /// Write a blank into every column a wide character covers, before the
@@ -171,6 +210,7 @@ impl DiffRenderer {
         &mut self,
         front: Option<&Surface>,
         back: &Surface,
+        rows: &[RowId],
         out: &mut W,
     ) -> io::Result<()> {
         self.queue.clear();
@@ -216,7 +256,13 @@ impl DiffRenderer {
             if index.is_multiple_of(width) && index + width <= len {
                 if let Some(front) = comparable {
                     let row = index..index + width;
-                    if front.cells[row.clone()] == back.cells[row] {
+                    let same_interior = (index / width).checked_sub(1).is_some_and(|y| {
+                        rows.get(y).is_some_and(|id| self.rows.get(y) == Some(id))
+                    });
+                    if (same_interior
+                        && front.cells[index] == back.cells[index]
+                        && front.cells[row.end - 1] == back.cells[row.end - 1])
+                        || front.cells[row.clone()] == back.cells[row] {
                         index += width;
                         continue;
                     }

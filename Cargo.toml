@@ -20,7 +20,7 @@ tokio = { version = "1", features = ["rt", "macros", "io-util", "time", "sync", 
 portable-pty = "0.8"
 # The version portable-pty already brings in, for the few calls it takes to
 # read and write a PTY without blocking on it.
-nix = { version = "0.25", default-features = false, features = ["fs", "poll"] }
+nix = { version = "0.25", default-features = false, features = ["fs", "poll", "time"] }
 # Built from git because no crates.io release wraps libghostty-vt 1.x yet
 # (0.2.2 pins a pre-1.0 Ghostty). This rev builds libghostty-vt 1.0.2, pinned
 # in its build script by Ghostty commit 573c4a2. Move to a crates.io version
@@ -68,3 +68,6 @@ harness = false
 [profile.dist]
 inherits = "release"
 lto = "thin"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["net", "fs"] }
