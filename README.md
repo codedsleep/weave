@@ -244,6 +244,17 @@ wv exec --session main capture-pane -t build.1 -p
 wv exec --session main display-message -p '#{window_name}'
 ```
 
+## Typing latency
+
+On Linux, two key presses or repeats less than 80 ms apart start a typing burst.
+While waiting for more input, the client and session server wake about once per
+millisecond. This reduces the delay of waking a sleeping CPU and can use more
+battery. The extra wake-ups stop after 80 ms without a key.
+
+To turn this off, set `export WEAVE_LOW_LATENCY=0` in your shell before starting
+wv. Each process reads its own environment, so an existing session server keeps
+its original setting when you reattach.
+
 ## Logs
 
 `~/.local/state/weave/weave.log`, rotating at 10 MB with 3 archives (`weave.log.1`–`.3`). Set `WEAVE_LOG=debug` (or `trace` / `warn` / `error`).

@@ -137,6 +137,7 @@ pub async fn run(mut stream: UnixStream, name: &str) -> anyhow::Result<ClientOut
         }
     });
 
+    let mut typing = super::typing::Typing::new();
     let result: anyhow::Result<ClientOutcome> = async {
         loop {
             tokio::select! {
@@ -165,7 +166,7 @@ pub async fn run(mut stream: UnixStream, name: &str) -> anyhow::Result<ClientOut
                         None => return Ok(ClientOutcome::ConnectionLost),
                     }
                 }
-                events = input.next() => {
+                events = typing.wait(input.next()) => {
                     // stdin closed: nothing more can be sent, so leave the
                     // session running rather than killing its panes.
                     let Some(events) = events else {
@@ -178,7 +179,9 @@ pub async fn run(mut stream: UnixStream, name: &str) -> anyhow::Result<ClientOut
                                 write_frame(&mut write_half, &ClientToServer::Resize { cols, rows }).await?;
                             }
                             Ok(event) => {
-                                write_frame(&mut write_half, &ClientToServer::Input(event)).await?;
+                                let message = ClientToServer::Input(event);
+                                write_frame(&mut write_half, &message).await?;
+                                typing.observe(&message);
                             }
                             Err(error) => {
                                 tracing::warn!("terminal input error: {error:#}");

@@ -16,6 +16,7 @@ pub mod server;
 pub mod sink;
 #[cfg(target_os = "linux")]
 mod terminal;
+mod typing;
 
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;

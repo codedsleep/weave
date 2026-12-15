@@ -263,8 +263,9 @@ async fn serve_connection(
         tty,
     ));
 
+    let mut typing = super::typing::Typing::new();
     loop {
-        let message: Option<ClientToServer> = match read_frame(&mut read_half).await {
+        let message: Option<ClientToServer> = match typing.wait(read_frame(&mut read_half)).await {
             Ok(message) => message,
             Err(error) => {
                 writer.abort();
@@ -281,11 +282,9 @@ async fn serve_connection(
         // Detach and quit are the client's last words; forward them, then stop
         // reading so the writer can flush the server's reply and close.
         let final_message = matches!(message, ClientToServer::Detach | ClientToServer::Quit);
+        typing.observe(&message);
         let event = SessionEvent::Message { from: id, message };
-        if app_tx.send(event).await.is_err() {
-            break;
-        }
-        if final_message {
+        if app_tx.send(event).await.is_err() || final_message {
             break;
         }
     }
