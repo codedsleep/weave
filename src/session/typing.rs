@@ -116,7 +116,7 @@ mod tests {
         assert_eq!(typing.last_key, first);
         assert!(!typing.active);
 
-        typing.last_key = Some(Instant::now() - BURST_GAP);
+        typing.last_key = Instant::now().checked_sub(BURST_GAP);
         typing.observe(&key(KeyEventKind::Press));
         assert!(!typing.active);
         typing.observe(&key(KeyEventKind::Repeat));
