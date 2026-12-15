@@ -118,6 +118,36 @@ impl Pane {
         self.emulator.mirror().grid().get(col, row).copied()
     }
 
+    /// A single pane owns the full width between two borders. Replace every
+    /// cell, so neither clearing the whole surface first nor checking the
+    /// old cells for wide glyphs is necessary.
+    pub(crate) fn draw_full(
+        &self,
+        surface: &mut Surface,
+        rect: Rect,
+    ) -> Option<Vec<super::emulator::RowId>> {
+        if rect.x != 0 || rect.y != 0 || rect.w != surface.width || rect.h > surface.height {
+            return None;
+        }
+        let rect = rect.content();
+        let mirror = self.emulator.mirror();
+        let grid = mirror.grid();
+        if (grid.width, grid.height) != (rect.w, rect.h) || self.size() != (rect.w, rect.h) {
+            return None;
+        }
+        let width = usize::from(surface.width);
+        let mut rows = surface.cells.chunks_exact_mut(width);
+        rows.next()?.fill(Cell::default());
+        for cells in grid.cells.chunks_exact(width - 2) {
+            let row = rows.next()?;
+            row[0] = Cell::default();
+            row[1..width - 1].copy_from_slice(cells);
+            row[width - 1] = Cell::default();
+        }
+        surface.cells[(usize::from(grid.height) + 1) * width..].fill(Cell::default());
+        Some(mirror.row_ids().to_vec())
+    }
+
     /// Draw the pane's grid into `surface` at `rect`, clipped to it.
     ///
     /// The clip is what keeps a pane whose emulator grid is still the old size

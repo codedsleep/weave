@@ -311,6 +311,8 @@ pub struct Mirror {
 struct Held {
     /// One cell per column.
     grid: Surface,
+    /// Identity follows an exact row copy, including when it scrolls.
+    row_ids: Vec<RowId>,
     /// Each row as plain text, trailing blanks trimmed.
     lines: Vec<String>,
     /// What each cell of `grid` was read from, and as. See the module
@@ -349,6 +351,7 @@ impl Emulator {
                 cells: CellIterator::new()?,
                 held: Held {
                     grid: Surface::new(cols, rows),
+                    row_ids: vec![RowId::new(); usize::from(rows)],
                     lines: vec![String::new(); usize::from(rows)],
                     seen: Seen::new(cols, rows),
                     raws: Vec::new(),
@@ -521,6 +524,10 @@ impl Mirror {
         &self.held.grid
     }
 
+    pub(crate) fn row_ids(&self) -> &[RowId] {
+        &self.held.row_ids
+    }
+
     /// The visible rows as text, top to bottom.
     pub fn lines(&self) -> &[String] {
         &self.held.lines
@@ -541,6 +548,7 @@ impl Mirror {
         let resized = cols != held.grid.width || rows != held.grid.height;
         if resized {
             held.grid = Surface::new(cols, rows);
+            held.row_ids = vec![RowId::new(); usize::from(rows)];
             held.lines.clear();
             held.lines.resize(usize::from(rows), String::new());
             // Nothing read at the old size says anything about a cell at the
@@ -589,6 +597,20 @@ impl Mirror {
     }
 }
 
+/// Equal identities guarantee equal cells, even across resizes and panes.
+/// Multiple consumers can refresh the mirror between two rendered frames,
+/// so the last refresh's dirty flags alone cannot tell us what to paint.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RowId(u64);
+
+impl RowId {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 impl Held {
     /// Bring row `y` up to date with `row`, whose cells are in `self.raws`.
     ///
@@ -616,6 +638,7 @@ impl Held {
             let (above, below) = self.lines.split_at_mut(from);
             above[y].clone_from(&below[0]);
             self.seen.copy_row(from, y);
+            self.row_ids[y] = self.row_ids[from];
 
             return Ok(());
         }
@@ -626,6 +649,7 @@ impl Held {
             was: from.and_then(|from| self.seen.row(from)),
             here: self.seen.row(y),
         };
+        self.row_ids[y] = RowId::new();
         let read = read_row(
             row,
             &self.raws,

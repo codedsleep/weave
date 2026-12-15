@@ -2753,7 +2753,7 @@ impl App {
     }
 
     /// Send this frame to every client, each diffed against its own screen.
-    fn flush_clients(&mut self) -> anyhow::Result<()> {
+    fn flush_clients(&mut self, rows: &[crate::term::emulator::RowId]) -> anyhow::Result<()> {
         let back = &mut self.back;
         let cursor = self.cursor;
         // With one client and no screen of its own to draw, nothing else
@@ -2775,7 +2775,7 @@ impl App {
                 client.diff.repaint(back, &mut client.buf)?;
                 client.needs_full_repaint = false;
             } else {
-                client.diff.flush(&client.front, back, &mut client.buf)?;
+                client.diff.flush_pane(&mut client.front, back, rows, &mut client.buf)?;
             }
 
             // Painting moves the cursor, so any frame that painted has to put
@@ -4741,7 +4741,7 @@ impl App {
         self.queue_buf.clear();
         let root = self.workspaces[self.current_workspace].root.as_ref();
         let focused = self.workspaces[self.current_workspace].focused;
-        compositor::compose(
+        let mut rows = compositor::compose_with_rows(
             root,
             &self.panes,
             focused,
@@ -4811,9 +4811,13 @@ impl App {
             self.sink.flush()?;
         }
         self.cursor = cursor;
-        // Before the swap below, which would hand every client the frame
-        // before this one as though it were this one.
-        self.flush_clients()?;
+        // An overlay can cover any part of a pane, even when the pane
+        // underneath it has not changed.
+        if self.picker.is_some() || self.debug.is_enabled() {
+            rows.clear();
+        }
+        // Every client needs this frame before the local swap below.
+        self.flush_clients(&rows)?;
         self.needs_full_repaint = false;
         if local {
             // One screen locally, so the buffers can be swapped rather than
