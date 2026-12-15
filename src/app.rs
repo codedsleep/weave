@@ -581,6 +581,7 @@ pub struct App {
     /// The indicators the status bar was last drawn with, so a frame is only
     /// forced when one of them actually changes.
     agent_indicators: Vec<chrome::AgentIndicator>,
+    status_cache: chrome::StatusCache,
     /// What each agent pane was doing at the last poll, so the moment one
     /// stops can be spotted. Only transitions ring the bell; the state itself
     /// says nothing about when it changed.
@@ -1053,6 +1054,7 @@ impl App {
             agent_screens: HashMap::new(),
             agent_screen_sizes: HashMap::new(),
             agent_indicators: Vec::new(),
+            status_cache: chrome::StatusCache::default(),
             agent_states: HashMap::new(),
             agent_working_since: HashMap::new(),
             agent_died_working: None,
@@ -4755,16 +4757,15 @@ impl App {
         );
         if self.status_bar {
             let indicators = self.workspace_indicators();
-            let agents = self.agent_indicators.clone();
             let status_left = self.status_left();
             let left_is_notice = self.status_left_is_notice();
-            chrome::draw_status_bar(
+            self.status_cache.draw(
                 &mut self.back,
                 &chrome::StatusBar {
                     left: &status_left,
                     left_is_notice,
                     workspaces: &indicators,
-                    agents: &agents,
+                    agents: &self.agent_indicators,
                     host: hostname(),
                     now: chrono::Local::now(),
                     powerline: self.options.flag("status-powerline"),
@@ -5191,6 +5192,7 @@ impl App {
             agent_screens: HashMap::new(),
             agent_screen_sizes: HashMap::new(),
             agent_indicators: Vec::new(),
+            status_cache: chrome::StatusCache::default(),
             agent_states: HashMap::new(),
             agent_working_since: HashMap::new(),
             agent_died_working: None,

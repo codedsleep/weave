@@ -1,5 +1,6 @@
 //! Borders, status bar, debug overlay.
 
+use chrono::Timelike;
 use crossterm::style::Color;
 use unicode_width::UnicodeWidthStr;
 
@@ -125,6 +126,68 @@ pub fn draw_borders(
         Node::Internal { a, b, .. } => {
             draw_borders(surface, a, panes, focused, theme, timeline, pane_titles);
             draw_borders(surface, b, panes, focused, theme, timeline, pane_titles);
+        }
+    }
+}
+
+/// A pane can update on every key while the status bar stays the same for
+/// a whole minute. Cache the row before overlays draw over it.
+#[derive(Default)]
+pub(crate) struct StatusCache {
+    row: Vec<Cell>,
+    key: Option<StatusKey>,
+}
+
+struct StatusKey {
+    theme: ThemeConfig,
+    minute: (chrono::NaiveDate, u32, u32),
+    left: String,
+    notice: bool,
+    workspaces: Vec<WorkspaceIndicator>,
+    agents: Vec<AgentIndicator>,
+    host: String,
+    powerline: bool,
+}
+
+impl StatusCache {
+    pub(crate) fn draw(&mut self, surface: &mut Surface, bar: &StatusBar<'_>, theme: ThemeConfig) {
+        let Some(y) = surface.height.checked_sub(1) else {
+            return;
+        };
+        let width = surface.width;
+        let minute = bar.now.naive_local();
+        let minute = (minute.date(), minute.hour(), minute.minute());
+        if self.row.len() == usize::from(width)
+            && self.key.as_ref().is_some_and(|k| {
+                k.theme == theme
+                    && k.minute == minute
+                    && k.left == bar.left
+                    && k.notice == bar.left_is_notice
+                    && k.workspaces == bar.workspaces
+                    && k.agents == bar.agents
+                    && k.host == bar.host
+                    && k.powerline == bar.powerline
+            })
+        {
+            if let Some(row) = surface.row_mut(0, y, width) {
+                row.copy_from_slice(&self.row);
+                return;
+            }
+        }
+
+        draw_status_bar(surface, bar, theme);
+        if let Some(row) = surface.row_mut(0, y, width) {
+            row.clone_into(&mut self.row);
+            self.key = Some(StatusKey {
+                theme,
+                minute,
+                left: bar.left.to_owned(),
+                notice: bar.left_is_notice,
+                workspaces: bar.workspaces.to_vec(),
+                agents: bar.agents.to_vec(),
+                host: bar.host.to_owned(),
+                powerline: bar.powerline,
+            });
         }
     }
 }
@@ -974,6 +1037,47 @@ mod tests {
 
         let bottom = bottom_row(&surface);
         assert!(!bottom.contains(AGENT_MARK), "{bottom}");
+    }
+
+    #[test]
+    fn cached_status_matches_a_fresh_bar_as_its_inputs_change() {
+        let mut cache = super::StatusCache::default();
+        let mut compare = |bar: &super::StatusBar<'_>, width, theme| {
+            let mut fresh = Surface::new(width, 3);
+            let mut reused = fresh.clone();
+            draw_status_bar(&mut fresh, bar, theme);
+            cache.draw(&mut reused, bar, theme);
+            assert_eq!(fresh, reused);
+        };
+        let windows = [workspace(1, "edit", true)];
+        let agents = [agent(1, "claude", AgentState::Working)];
+        let mut bar = status_bar("main", &[], &[]);
+        compare(&bar, 120, TEST_THEME);
+        compare(&bar, 120, TEST_THEME);
+        bar.workspaces = &windows;
+        compare(&bar, 120, TEST_THEME);
+        bar.agents = &agents;
+        compare(&bar, 120, TEST_THEME);
+        bar.now += chrono::Duration::minutes(1);
+        compare(&bar, 120, TEST_THEME);
+        bar.left_is_notice = true;
+        compare(&bar, 120, TEST_THEME);
+        bar.left = "notice";
+        compare(&bar, 120, TEST_THEME);
+        bar.powerline = false;
+        compare(&bar, 120, TEST_THEME);
+        bar.host = "renamed";
+        compare(&bar, 120, TEST_THEME);
+        compare(
+            &bar,
+            120,
+            ThemeConfig {
+                status_fg: Color::Red,
+                ..TEST_THEME
+            },
+        );
+        compare(&bar, 24, TEST_THEME);
+        compare(&bar, 120, TEST_THEME);
     }
 
     #[test]
