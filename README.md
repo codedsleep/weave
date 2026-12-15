@@ -165,7 +165,9 @@ set -g agent-minimum-run 3000
 
 ## Sessions
 
-The client owns your terminal — raw mode, alternate screen, input events — and nothing else. Everything that survives a detach lives in the session server: PTYs, per-pane terminal state, layout tree, animation timeline and the renderer. The server ships rendered frames down a unix socket.
+The client manages raw mode, the alternate screen, input and resizing. The session server keeps the panes, terminal state, layout, animations and renderer alive across detaches.
+
+On Linux the client can give the server a separate, nonblocking handle to write directly to the terminal. This saves a trip through the client for every frame. When that handle is unavailable, including on other platforms, the server sends frames over the Unix socket for the client to write.
 
 ```sh
 wv                     # start a session (auto-named weave-<uid>) and attach
